@@ -59,6 +59,24 @@ WRDS_PASSWORD=your_wrds_password
 jupyter notebook examples/FinRL_Full_Workflow.ipynb
 ```
 
+## chatter_overlay_example.py
+
+A small risk overlay on top of any weights: a stock is trimmed for a day when
+it is mentioned much more than usual and the sentiment index is low. The
+example prints today's weights for an equal-weight portfolio and backtests it
+with and without the overlay.
+
+```bash
+export ASSETFEED_API_KEY=...   # key from https://assetfeed.com/market-data/api?utm_source=github&utm_medium=pr&utm_campaign=integrations&utm_content=FinRL-Trading
+python examples/chatter_overlay_example.py --tickers AAPL MSFT NVDA TSLA
+```
+
+Daily data, US tickers. By default it works on 7 days of history, and the
+newest point can be the day before yesterday, so a row dated today uses that
+day. The backtest covers a few trading days: it shows how the overlay plugs in,
+it is not evidence that the overlay helps and not a trading signal. The logic is
+in `src/strategies/chatter_overlay.py`.
+
 ## 📊 Performance Metrics
 
 The tutorial demonstrates calculation of:
