@@ -346,18 +346,29 @@ class DataStore:
     # News helpers
     # =========================
 
+    @staticmethod
+    def news_publication_time(article: Dict[str, Any]) -> Optional[datetime]:
+        """Read a source date without filling in missing dates from the system clock."""
+        for field in ('publishedDate', 'published_datetime', 'date'):
+            value = article.get(field)
+            if isinstance(value, str):
+                try:
+                    return datetime.fromisoformat(value.strip())
+                except ValueError:
+                    continue
+        return None
+
     def save_news_articles(self, ticker: str, articles: List[Dict[str, Any]]) -> int:
-        """Persist news articles."""
+        """Persist news articles with a source publication date."""
         if not ticker or not articles:
             return 0
 
         rows = []
         for article in articles:
             symbol = article.get('symbol') or ticker
-            published_raw = article.get('publishedDate') or article.get('published_datetime') or article.get('date')
-            published_ts = pd.to_datetime(published_raw, errors='coerce')
-            if pd.isna(published_ts):
-                published_ts = pd.Timestamp.utcnow()
+            published_ts = self.news_publication_time(article)
+            if published_ts is None:
+                continue
             published_datetime = published_ts.strftime('%Y-%m-%d %H:%M:%S')
             published_date = published_ts.strftime('%Y-%m-%d')
             body = article.get('text') or article.get('body') or ''

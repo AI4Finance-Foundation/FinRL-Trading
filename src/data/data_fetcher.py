@@ -518,13 +518,24 @@ class FMPFetcher(BaseDataFetcher, DataSource):
 
                     logger.info(f"Fetched {len(news_items)} news entries for {ticker} ({range_start}->{range_end})")
 
-                    for item in news_items:
-                        item.setdefault('symbol', ticker)
-                        if not item.get('publishedDate'):
-                            item['publishedDate'] = datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')
+                    dated_items = [
+                        item for item in news_items
+                        if isinstance(item, dict) and self.data_store.news_publication_time(item) is not None
+                    ]
+                    if len(dated_items) < len(news_items):
+                        logger.warning(
+                            "Skipping %d news entries without a publication date for %s",
+                            len(news_items) - len(dated_items), ticker
+                        )
+                        if not dated_items:
+                            # A malformed response is not evidence that this range had no news.
+                            continue
 
-                    new_articles.extend(news_items)
-                    completed_ranges.append((range_start, range_end, len(news_items)))
+                    for item in dated_items:
+                        item.setdefault('symbol', ticker)
+
+                    new_articles.extend(dated_items)
+                    completed_ranges.append((range_start, range_end, len(dated_items)))
                 except requests.RequestException as exc:
                     logger.warning(f"Failed to fetch news for {ticker} ({range_start}->{range_end}): {exc}")
         else:
