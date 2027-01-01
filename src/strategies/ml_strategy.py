@@ -82,6 +82,86 @@ class MLStockSelectionStrategy(BaseStrategy):
         """
         super().__init__(config)
 
+    @staticmethod
+    def _water_fill_caps(
+        weights: pd.Series,
+        caps: pd.Series,
+        target_total: float,
+    ) -> pd.Series:
+        """Scale positive weights proportionally to reach ``target_total`` without exceeding ``caps``."""
+        result = pd.Series(0.0, index=weights.index, dtype=float)
+        if target_total <= 0.0:
+            return result
+
+        active = weights > 0.0
+        if not active.any():
+            return result
+
+        eff_caps = caps.loc[active].astype(float).clip(lower=0.0)
+        active_w = weights.loc[active].astype(float)
+        result.loc[active] = np.minimum(active_w, eff_caps)
+
+        free = active.copy()
+        tol = 1e-12
+        for _ in range(len(result) + 1):
+            free_idx = free[free].index
+            if len(free_idx) == 0:
+                break
+            remaining = target_total - float(result.sum())
+            if remaining <= tol:
+                break
+            free_sum = float(result.loc[free_idx].sum())
+            if free_sum <= 0.0:
+                break
+            proposed = result.loc[free_idx] * ((free_sum + remaining) / free_sum)
+            capped_mask = proposed >= eff_caps.loc[free_idx] - tol
+            if capped_mask.any():
+                capped_idx = free_idx[capped_mask]
+                result.loc[capped_idx] = eff_caps.loc[capped_idx]
+                free.loc[capped_idx] = False
+            else:
+                result.loc[free_idx] = proposed
+                break
+
+        return result
+
+    @classmethod
+    def _redistribute_with_caps(
+        cls,
+        weights: pd.Series,
+        caps: pd.Series,
+        target_total: float,
+    ) -> pd.Series:
+        """Scale weights proportionally to ``target_total`` while enforcing per-element ``caps``."""
+        result = pd.Series(0.0, index=weights.index, dtype=float)
+        if target_total <= 0.0:
+            return result
+
+        active = weights > 0.0
+        if not active.any():
+            return result
+
+        active_w = weights.loc[active].astype(float)
+        eff_caps = caps.loc[active].astype(float).clip(lower=0.0)
+        capped = np.minimum(active_w, eff_caps)
+
+        tol = 1e-12
+        if float(capped.sum()) <= target_total + tol:
+            return cls._water_fill_caps(weights, caps, target_total)
+
+        # Need to scale down to target_total: first scale proportionally.
+        scaled = active_w * (target_total / float(active_w.sum()))
+        if (scaled <= eff_caps + tol).all():
+            result.loc[active] = scaled
+            return result
+
+        # Scaling down still leaves some entries above their cap; cap the
+        # scaled entries (whose sum is <= target_total) and redistribute the
+        # remaining budget proportionally among uncapped entries.
+        scaled_capped_full = pd.Series(0.0, index=weights.index, dtype=float)
+        scaled_capped_full.loc[active] = np.minimum(scaled, eff_caps)
+        return cls._water_fill_caps(scaled_capped_full, caps, target_total)
+
     def apply_risk_limits(self, weights_df: pd.DataFrame) -> pd.DataFrame:
         """Apply position and sector concentration limits and renormalize.
 
@@ -101,60 +181,68 @@ class MLStockSelectionStrategy(BaseStrategy):
         max_sector_weight = float(getattr(self.config, 'max_sector_weight', 0.3))
 
         weights_df = weights_df.copy()
-        total = weights_df['weight'].sum()
-        if total is None or total == 0:
+        weights = pd.to_numeric(weights_df['weight'], errors='coerce').fillna(0.0).astype(float)
+        total = float(weights.sum())
+        if total <= 0.0:
             return weights_df
 
         # Normalize to 1 so caps are comparable across calls.
-        weights_df['weight'] = weights_df['weight'] / total
+        weights = weights / total
 
+        stock_caps = pd.Series(max_weight_per_stock, index=weights.index, dtype=float)
         has_sector = 'sector' in weights_df.columns
-        for _ in range(50):
-            changed = False
 
-            # Sector-level cap: scale over-cap sectors down and redistribute
-            # the freed weight to under-cap sectors by remaining room.
-            if has_sector:
-                sec_tot = weights_df.groupby('sector', observed=True)['weight'].transform('sum')
-                over_sec = sec_tot > max_sector_weight
-                if over_sec.any():
-                    changed = True
-                    weights_df.loc[over_sec, 'weight'] *= max_sector_weight / sec_tot[over_sec]
-                    under_sec = ~over_sec
-                    if under_sec.any():
-                        under_tot = weights_df.loc[under_sec].groupby(
-                            'sector', observed=True
-                        )['weight'].transform('sum')
-                        room = (max_sector_weight - under_tot).clip(lower=0)
-                        freed = float((sec_tot[over_sec] - max_sector_weight).sum())
-                        room_sum = float(room.sum())
-                        if room_sum > 0 and freed > 0:
-                            nonzero = under_tot > 0
-                            # Allocation per sector is proportional to its
-                            # remaining room, never exceeding that room.
-                            boost = np.minimum(
-                                freed * room / room_sum, room
-                            )
-                            factor = pd.Series(1.0, index=under_tot.index)
-                            factor[nonzero] = 1.0 + boost[nonzero] / under_tot[nonzero]
-                            weights_df.loc[under_sec, 'weight'] *= factor.values
+        if not has_sector:
+            weights_df['weight'] = self._redistribute_with_caps(weights, stock_caps, 1.0)
+            return weights_df
 
-            # Per-stock cap: redistribute excess proportionally.
-            over_stock = weights_df['weight'] > max_weight_per_stock
-            if over_stock.any():
-                changed = True
-                excess = float((weights_df.loc[over_stock, 'weight'] - max_weight_per_stock).sum())
-                weights_df.loc[over_stock, 'weight'] = max_weight_per_stock
-                below = ~over_stock
-                below_sum = float(weights_df.loc[below, 'weight'].sum())
-                if below.any() and below_sum > 0:
-                    weights_df.loc[below, 'weight'] += excess * (
-                        weights_df.loc[below, 'weight'] / below_sum
-                    )
+        # Two-stage water-filling:
+        # 1) Compute feasible sector-level target weights summing to 1 (or the
+        #    maximum feasible total), where each sector's cap is
+        #    min(max_sector_weight, n_positive_stocks * max_weight_per_stock).
+        #    Rows with missing sector are treated as singleton groups capped at
+        #    max_weight_per_stock.
+        # 2) Within each group, redistribute its target weight across stocks
+        #    subject to max_weight_per_stock.
+        sector_series = weights_df['sector']
+        group_keys = []
+        group_caps_list = []
+        for pos in range(len(weights_df)):
+            sec = sector_series.iloc[pos]
+            if pd.isna(sec):
+                group_keys.append((None, pos))
+                group_caps_list.append(max_weight_per_stock)
+            else:
+                group_keys.append(sec)
 
-            if not changed:
-                break
+        buckets = pd.Series(group_keys, index=weights.index)
+        group_indices = buckets.groupby(buckets, sort=False).indices
+        group_weights_map: Dict[Any, float] = {}
+        group_caps_map: Dict[Any, float] = {}
 
+        for key, positions in group_indices.items():
+            sec_w = weights.iloc[positions]
+            n_pos = int((sec_w > 0.0).sum())
+            group_weights_map[key] = float(sec_w.sum())
+            if isinstance(key, tuple) and key[0] is None:
+                group_caps_map[key] = max_weight_per_stock
+            else:
+                group_caps_map[key] = min(max_sector_weight, n_pos * max_weight_per_stock)
+
+        group_weights = pd.Series(group_weights_map, dtype=float)
+        group_caps = pd.Series(group_caps_map, dtype=float)
+        target_group_weights = self._redistribute_with_caps(group_weights, group_caps, 1.0)
+
+        final_weights = pd.Series(0.0, index=weights.index, dtype=float)
+        for key, positions in group_indices.items():
+            sec_w = weights.iloc[positions]
+            sec_caps = stock_caps.iloc[positions]
+            sec_target = float(target_group_weights[key])
+            final_weights.iloc[positions] = self._redistribute_with_caps(
+                sec_w, sec_caps, sec_target
+            )
+
+        weights_df['weight'] = final_weights
         return weights_df
 
     def _compute_min_variance_weights(self, 
