@@ -10,12 +10,14 @@ Executes trading strategies through Alpaca:
 """
 
 import logging
+import math
 from typing import Dict, List, Optional, Any, Tuple
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 import json
 
+import numpy as np
 import pandas as pd
 
 import os
@@ -65,8 +67,36 @@ class ExecutionResult:
             self.metadata = {}
 
 
+def _build_positions_map(positions: List[Dict[str, Any]]) -> Dict[str, float]:
+    """Build a symbol -> net market_value map from a single positions snapshot."""
+    positions_map: Dict[str, float] = {}
+    for position in positions:
+        symbol = position.get('symbol')
+        if not symbol:
+            continue
+        raw_mv = position.get('market_value', 0.0)
+        if isinstance(raw_mv, (bool, np.bool_)):
+            continue
+        try:
+            mv = float(raw_mv)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(mv):
+            continue
+        positions_map[symbol] = positions_map.get(symbol, 0.0) + mv
+    return positions_map
+
+
 class TradeExecutor:
     """Executes trading strategies through Alpaca."""
+
+    _DEFAULT_TICKER_MAP: Dict[str, str] = {
+        '001': 'AAPL',
+        '002': 'MSFT',
+        '003': 'GOOGL',
+        '004': 'AMZN',
+        '005': 'META',
+    }
 
     def __init__(self, alpaca_manager: AlpacaManager, config: ExecutionConfig = None):
         """
@@ -128,12 +158,40 @@ class TradeExecutor:
                 metadata={'error': 'No weights generated'}
             )
 
-        # Convert weights to order requests
-        orders = self._weights_to_orders(strategy_result.weights, account_name)
+        # Reuse pre-fetched portfolio state within this single execution call
+        positions_map: Optional[Dict[str, float]] = None
+        if isinstance(portfolio_before.get('positions'), list):
+            positions_map = _build_positions_map(portfolio_before['positions'])
 
-        # Apply risk checks
+        prefetched_pv: Optional[float] = None
+        raw_pv = portfolio_before.get('portfolio_value')
+        if raw_pv is not None and not isinstance(raw_pv, (bool, np.bool_)):
+            try:
+                pv_val = float(raw_pv)
+                if math.isfinite(pv_val) and pv_val > 0.0:
+                    prefetched_pv = pv_val
+            except (TypeError, ValueError):
+                prefetched_pv = None
+
+        prices_map: Dict[str, float] = {}
+
+        # Convert weights to order requests (batch positions snapshot + netted weights)
+        orders = self._weights_to_orders(
+            strategy_result.weights,
+            account_name,
+            positions_map=positions_map,
+            portfolio_value=prefetched_pv,
+            prices_map=prices_map,
+        )
+
+        # Apply risk checks (reusing portfolio value and per-call quotes)
         if self.config.risk_checks_enabled:
-            orders = self._apply_risk_checks(orders, account_name)
+            orders = self._apply_risk_checks(
+                orders,
+                account_name,
+                portfolio_value=prefetched_pv,
+                prices_map=prices_map,
+            )
 
         # Execute orders
         orders_placed, orders_failed = self._execute_orders(orders, account_name)
@@ -234,86 +292,187 @@ class TradeExecutor:
         self.logger.info(f"Portfolio rebalance completed: {len(orders_placed)} orders placed, {len(orders_failed)} failed")
         return result
 
-    def _weights_to_orders(self, weights_df: pd.DataFrame, account_name: str) -> List[OrderRequest]:
-        """Convert strategy weights to order requests."""
-        orders = []
+    def _weights_to_orders(
+        self,
+        weights_df: pd.DataFrame,
+        account_name: str,
+        positions_map: Optional[Dict[str, float]] = None,
+        portfolio_value: Optional[float] = None,
+        prices_map: Optional[Dict[str, float]] = None,
+    ) -> List[OrderRequest]:
+        """Convert strategy weights to netted order requests using a single positions snapshot."""
+        if weights_df is None or len(weights_df) == 0:
+            return []
+        if 'gvkey' not in weights_df.columns or 'weight' not in weights_df.columns:
+            self.logger.warning("weights_df must contain 'gvkey' and 'weight' columns")
+            return []
 
-        # Get current portfolio value
-        portfolio_value = self.alpaca.get_portfolio_value(account_name)
+        # Resolve portfolio value (reuse caller snapshot when valid)
+        if portfolio_value is None:
+            portfolio_value = self.alpaca.get_portfolio_value(account_name)
+        if isinstance(portfolio_value, (bool, np.bool_)) or not math.isfinite(portfolio_value) or portfolio_value <= 0.0:
+            self.logger.warning(f"Invalid portfolio_value ({portfolio_value}) for account {account_name}; skipping orders")
+            return []
 
-        for _, row in weights_df.iterrows():
-            gvkey = row['gvkey']
-            weight = row['weight']
+        # Net weights by resolved ticker first so duplicate gvkeys or mapping collisions
+        # never generate opposing BUY+SELL orders against stale holdings.
+        net_weights: Dict[str, float] = {}
+        for gvkey, weight in zip(weights_df['gvkey'].tolist(), weights_df['weight'].tolist()):
+            if gvkey is None or (isinstance(gvkey, float) and math.isnan(gvkey)):
+                self.logger.warning(f"Skipping missing gvkey with weight={weight}")
+                continue
+            if isinstance(weight, (bool, np.bool_)):
+                self.logger.warning(f"Skipping non-numeric boolean weight for {gvkey}: {weight}")
+                continue
+            try:
+                weight_float = float(weight)
+            except (TypeError, ValueError):
+                self.logger.warning(f"Skipping invalid weight for {gvkey}: {weight}")
+                continue
+            if not math.isfinite(weight_float):
+                self.logger.warning(f"Skipping non-finite weight for {gvkey}: {weight}")
+                continue
 
-            # Convert gvkey to ticker (simplified - in practice you'd need a mapping)
             ticker = self._gvkey_to_ticker(gvkey)
+            net_weights[ticker] = net_weights.get(ticker, 0.0) + weight_float
 
-            # Calculate target position value
-            target_value = portfolio_value * weight
+        if not net_weights:
+            return []
 
-            # Get current position
-            current_value = self._get_current_position_value(ticker, account_name)
+        # Fetch all positions in a single snapshot (O(1) API call instead of N+1)
+        if positions_map is None:
+            positions_map = self._fetch_positions_map(account_name)
 
-            # Calculate order value
+        min_order_size = self.config.min_order_size
+        orders: List[OrderRequest] = []
+        get_price = self._get_current_price
+
+        for ticker, net_weight in net_weights.items():
+            if not math.isfinite(net_weight):
+                self.logger.warning(f"Skipping non-finite net weight for {ticker}: {net_weight}")
+                continue
+
+            target_value = portfolio_value * net_weight
+            if not math.isfinite(target_value):
+                self.logger.warning(f"Skipping non-finite target value for {ticker}")
+                continue
+
+            current_value = positions_map.get(ticker, 0.0)
             order_value = target_value - current_value
 
-            if abs(order_value) >= self.config.min_order_size:
-                # Get current price
+            if abs(order_value) < min_order_size:
+                continue
+
+            # Get current price (populate per-call prices_map when provided)
+            if prices_map is not None and ticker in prices_map:
+                price = prices_map[ticker]
+            else:
                 try:
-                    price = self._get_current_price(ticker, account_name)
-                    shares = order_value / price
-
-                    if abs(shares) >= 1:  # Minimum 1 share
-                        order = OrderRequest(
-                            symbol=ticker,
-                            quantity=abs(shares),
-                            side='buy' if shares > 0 else 'sell',
-                            order_type='market'
-                        )
-                        orders.append(order)
-
+                    price = get_price(ticker, account_name)
                 except Exception as e:
                     self.logger.warning(f"Could not get price for {ticker}: {e}")
+                    continue
+                if prices_map is not None:
+                    prices_map[ticker] = price
+
+            if isinstance(price, (bool, np.bool_)) or not math.isfinite(price) or price <= 0.0:
+                self.logger.warning(f"Skipping order for {ticker}: invalid price {price}")
+                continue
+
+            shares = order_value / price
+            if math.isfinite(shares) and abs(shares) >= 1.0:
+                orders.append(
+                    OrderRequest(
+                        symbol=ticker,
+                        quantity=abs(shares),
+                        side='buy' if shares > 0.0 else 'sell',
+                        order_type='market',
+                    )
+                )
 
         return orders
 
-    def _apply_risk_checks(self, orders: List[OrderRequest], account_name: str) -> List[OrderRequest]:
-        """Apply risk checks to orders."""
-        filtered_orders = []
+    def _apply_risk_checks(
+        self,
+        orders: List[OrderRequest],
+        account_name: str,
+        portfolio_value: Optional[float] = None,
+        prices_map: Optional[Dict[str, float]] = None,
+    ) -> List[OrderRequest]:
+        """Apply risk checks to orders with at most one quote lookup per symbol."""
+        if not orders:
+            return []
+
+        local_prices: Dict[str, float] = dict(prices_map) if prices_map else {}
+        filtered_orders: List[Tuple[OrderRequest, float]] = []
 
         for order in orders:
-            # Check order value limit
-            try:
-                price = self._get_current_price(order.symbol, account_name)
-                order_value = abs(order.quantity * price)
-
-                if order_value > self.config.max_order_value:
-                    self.logger.warning(f"Order value ${order_value:.2f} exceeds limit ${self.config.max_order_value:.2f} for {order.symbol}")
-                    continue
-
-                filtered_orders.append(order)
-
-            except Exception as e:
-                self.logger.warning(f"Could not check risk for {order.symbol}: {e}")
+            if not math.isfinite(order.quantity) or order.quantity <= 0.0:
+                self.logger.warning(f"Skipping order with invalid quantity for {order.symbol}: {order.quantity}")
                 continue
 
-        # Check portfolio turnover
-        total_turnover = sum(
-            abs(order.quantity * self._get_current_price(order.symbol, account_name))
-            for order in filtered_orders
-        )
+            price = local_prices.get(order.symbol)
+            if price is None:
+                try:
+                    price = self._get_current_price(order.symbol, account_name)
+                except Exception as e:
+                    self.logger.warning(f"Could not check risk for {order.symbol}: {e}")
+                    continue
+                local_prices[order.symbol] = price
 
-        portfolio_value = self.alpaca.get_portfolio_value(account_name)
-        turnover_ratio = total_turnover / portfolio_value if portfolio_value > 0 else 0
+            if isinstance(price, (bool, np.bool_)) or not math.isfinite(price) or price <= 0.0:
+                self.logger.warning(f"Rejecting order with invalid price for {order.symbol}: {price}")
+                continue
 
-        if turnover_ratio > self.config.max_portfolio_turnover:
-            self.logger.warning(f"Portfolio turnover {turnover_ratio:.2%} exceeds limit {self.config.max_portfolio_turnover:.2%}")
-            # Scale down orders to meet turnover limit
-            scale_factor = self.config.max_portfolio_turnover / turnover_ratio
-            for order in filtered_orders:
-                order.quantity *= scale_factor
+            order_value = abs(order.quantity * price)
+            if not math.isfinite(order_value):
+                self.logger.warning(f"Rejecting order with non-finite value for {order.symbol}")
+                continue
 
-        return filtered_orders
+            if order_value > self.config.max_order_value:
+                self.logger.warning(
+                    f"Order value ${order_value:.2f} exceeds limit ${self.config.max_order_value:.2f} for {order.symbol}"
+                )
+                continue
+
+            filtered_orders.append((order, order_value))
+
+        if not filtered_orders:
+            return []
+
+        # Compute portfolio turnover using already-validated order values (zero duplicate quote calls)
+        total_turnover = sum(order_value for _, order_value in filtered_orders)
+
+        if portfolio_value is None:
+            portfolio_value = self.alpaca.get_portfolio_value(account_name)
+
+        if (
+            portfolio_value is not None
+            and not isinstance(portfolio_value, (bool, np.bool_))
+            and math.isfinite(portfolio_value)
+            and portfolio_value > 0.0
+        ):
+            turnover_ratio = total_turnover / portfolio_value
+        else:
+            turnover_ratio = 0.0
+
+        max_turnover = max(0.0, float(self.config.max_portfolio_turnover))
+        if turnover_ratio > max_turnover:
+            self.logger.warning(
+                f"Portfolio turnover {turnover_ratio:.2%} exceeds limit {max_turnover:.2%}"
+            )
+            if max_turnover <= 0.0:
+                return []
+            scale_factor = max_turnover / turnover_ratio
+            scaled_orders: List[OrderRequest] = []
+            for order, _ in filtered_orders:
+                scaled_qty = order.quantity * scale_factor
+                if math.isfinite(scaled_qty) and scaled_qty > 0.0:
+                    order.quantity = scaled_qty
+                    scaled_orders.append(order)
+            return scaled_orders
+
+        return [order for order, _ in filtered_orders]
 
     def _execute_orders(self, orders: List[OrderRequest], account_name: str) -> Tuple[List[OrderResponse], List[Dict]]:
         """Execute orders and handle results."""
@@ -369,23 +528,45 @@ class TradeExecutor:
 
     def _gvkey_to_ticker(self, gvkey: str) -> str:
         """Convert gvkey to ticker symbol."""
-        # Simplified mapping - in practice you'd use a lookup table
-        ticker_map = {
-            '001': 'AAPL',
-            '002': 'MSFT',
-            '003': 'GOOGL',
-            '004': 'AMZN',
-            '005': 'META'
-        }
-        return ticker_map.get(gvkey, gvkey)  # Return gvkey if not found
+        return self._DEFAULT_TICKER_MAP.get(gvkey, gvkey)
 
-    def _get_current_position_value(self, ticker: str, account_name: str) -> float:
-        """Get current position value for a ticker."""
+    def _fetch_positions_map(self, account_name: str) -> Dict[str, float]:
+        """Fetch all account positions in one API call and return symbol -> market_value."""
         try:
             positions = self.alpaca.get_positions(account_name)
+            return _build_positions_map(positions)
+        except Exception as e:
+            self.logger.warning(f"Could not get positions for account {account_name}: {e}")
+            return {}
+
+    def _get_current_position_value(
+        self,
+        ticker: str,
+        account_name: str,
+        positions_map: Optional[Dict[str, float]] = None,
+    ) -> float:
+        """Get current position value for a ticker."""
+        if positions_map is not None:
+            return positions_map.get(ticker, 0.0)
+
+        try:
+            positions = self.alpaca.get_positions(account_name)
+            total_value = 0.0
+            found = False
             for position in positions:
-                if position['symbol'] == ticker:
-                    return float(position['market_value'])
+                if position.get('symbol') == ticker:
+                    raw_mv = position.get('market_value', 0.0)
+                    if isinstance(raw_mv, (bool, np.bool_)):
+                        continue
+                    try:
+                        mv = float(raw_mv)
+                    except (TypeError, ValueError):
+                        continue
+                    if math.isfinite(mv):
+                        total_value += mv
+                        found = True
+            if found:
+                return total_value
         except Exception as e:
             self.logger.warning(f"Could not get position value for {ticker}: {e}")
 
@@ -397,11 +578,31 @@ class TradeExecutor:
             # Get quote from Alpaca
             account = self.alpaca._get_account(account_name)
             quote = self.alpaca._api_request("GET", f"/v2/stocks/{ticker}/quotes", account=account)
-            return float(quote['askprice'])  # Use ask price for buying
         except Exception as e:
             self.logger.warning(f"Could not get price for {ticker}: {e}")
-            # Return a default price
+            # Return a default price on quote lookup failure
             return 100.0
+
+        if not isinstance(quote, dict) or 'askprice' not in quote:
+            self.logger.warning(f"Missing askprice in quote for {ticker}: {quote}")
+            return 0.0
+
+        raw_ask = quote['askprice']
+        if isinstance(raw_ask, (bool, np.bool_)):
+            self.logger.warning(f"Invalid boolean askprice for {ticker}: {raw_ask}")
+            return 0.0
+
+        try:
+            price = float(raw_ask)
+        except (TypeError, ValueError) as e:
+            self.logger.warning(f"Invalid askprice for {ticker}: {e}")
+            return 0.0
+
+        if not math.isfinite(price) or price <= 0.0:
+            self.logger.warning(f"Non-positive or non-finite askprice for {ticker}: {price}")
+            return 0.0
+
+        return price
 
     def _log_execution(self, strategy_result: StrategyResult,
                       orders_placed: List[OrderResponse],
@@ -489,7 +690,9 @@ if __name__ == "__main__":
             raise ValueError("Sum of weights is 0, cannot execute rebalance")
         df_latest["weight"] = df_latest["weight"] / weight_sum
 
-        target_weights = {row["gvkey"]: float(row["weight"]) for _, row in df_latest.iterrows()}
+        target_weights = dict(
+            zip(df_latest["gvkey"].tolist(), df_latest["weight"].astype(float).tolist())
+        )
 
         print(f"Latest weights date: {latest_date}")
         print(f"Symbols count: {len(target_weights)}")
