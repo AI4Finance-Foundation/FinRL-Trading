@@ -82,6 +82,113 @@ class MLStockSelectionStrategy(BaseStrategy):
         """
         super().__init__(config)
 
+    @staticmethod
+    def _water_fill_arrays(
+        weights: np.ndarray,
+        caps: np.ndarray,
+        target_total: float,
+    ) -> np.ndarray:
+        """Scale positive weights proportionally to reach ``target_total`` without exceeding ``caps``."""
+        n = len(weights)
+        result = np.zeros(n, dtype=np.float64)
+        if not np.isfinite(target_total) or target_total <= 0.0 or n == 0:
+            return result
+
+        active = np.isfinite(weights) & (weights > 0.0)
+        if not active.any():
+            return result
+
+        eff_caps = np.where(np.isfinite(caps), np.maximum(caps, 0.0), 0.0)
+        result[active] = np.minimum(weights[active], eff_caps[active])
+
+        free = active.copy()
+        tol = 1e-12
+        for _ in range(n + 1):
+            if not free.any():
+                break
+            remaining = target_total - float(result.sum())
+            if remaining <= tol:
+                break
+            free_vals = result[free]
+            free_sum = float(free_vals.sum())
+            if free_sum <= 0.0:
+                break
+            proposed = free_vals * ((free_sum + remaining) / free_sum)
+            capped_mask = proposed >= eff_caps[free] - tol
+            if capped_mask.any():
+                cap_positions = np.flatnonzero(free)[capped_mask]
+                result[cap_positions] = eff_caps[cap_positions]
+                free[cap_positions] = False
+            else:
+                result[free] = proposed
+                break
+
+        return result
+
+    @staticmethod
+    def _water_fill_caps(
+        weights: pd.Series,
+        caps: pd.Series,
+        target_total: float,
+    ) -> pd.Series:
+        """Scale positive weights proportionally to reach ``target_total`` without exceeding ``caps``."""
+        w_arr = weights.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+        c_arr = caps.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+        out = MLStockSelectionStrategy._water_fill_arrays(w_arr, c_arr, target_total)
+        return pd.Series(out, index=weights.index, dtype=float)
+
+    @classmethod
+    def _redistribute_with_arrays(
+        cls,
+        weights: np.ndarray,
+        caps: np.ndarray,
+        target_total: float,
+    ) -> np.ndarray:
+        """Scale weights proportionally to ``target_total`` while enforcing per-element ``caps``."""
+        n = len(weights)
+        if not np.isfinite(target_total) or target_total <= 0.0 or n == 0:
+            return np.zeros(n, dtype=np.float64)
+
+        active = np.isfinite(weights) & (weights > 0.0)
+        if not active.any():
+            return np.zeros(n, dtype=np.float64)
+
+        eff_caps = np.where(np.isfinite(caps), np.maximum(caps, 0.0), 0.0)
+        active_w = weights[active]
+        active_caps = eff_caps[active]
+        capped = np.minimum(active_w, active_caps)
+
+        tol = 1e-12
+        if float(capped.sum()) <= target_total + tol:
+            return cls._water_fill_arrays(weights, eff_caps, target_total)
+
+        # Need to scale down to target_total: first scale proportionally.
+        scaled = active_w * (target_total / float(active_w.sum()))
+        if (scaled <= active_caps + tol).all():
+            out = np.zeros(n, dtype=np.float64)
+            out[active] = scaled
+            return out
+
+        # Scaling down still leaves some entries above their cap; cap the
+        # scaled entries (whose sum is <= target_total) and redistribute the
+        # remaining budget proportionally among uncapped entries.
+        scaled_capped_full = np.zeros(n, dtype=np.float64)
+        scaled_capped_full[active] = np.minimum(scaled, active_caps)
+        return cls._water_fill_arrays(scaled_capped_full, eff_caps, target_total)
+
+    @classmethod
+    def _redistribute_with_caps(
+        cls,
+        weights: pd.Series,
+        caps: pd.Series,
+        target_total: float,
+    ) -> pd.Series:
+        """Scale weights proportionally to ``target_total`` while enforcing per-element ``caps``."""
+        w_arr = weights.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+        c_arr = caps.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+        out = cls._redistribute_with_arrays(w_arr, c_arr, target_total)
+        return pd.Series(out, index=weights.index, dtype=float)
+
     def apply_risk_limits(self, weights_df: pd.DataFrame) -> pd.DataFrame:
         """Apply position and sector concentration limits and renormalize.
 
@@ -97,64 +204,75 @@ class MLStockSelectionStrategy(BaseStrategy):
         if weights_df is None or len(weights_df) == 0 or 'weight' not in weights_df.columns:
             return weights_df
 
-        max_weight_per_stock = float(getattr(self.config, 'max_weight_per_stock', 0.1))
-        max_sector_weight = float(getattr(self.config, 'max_sector_weight', 0.3))
+        raw_stock_cap = float(getattr(self.config, 'max_weight_per_stock', 0.1))
+        raw_sector_cap = float(getattr(self.config, 'max_sector_weight', 0.3))
+        stock_cap = max(0.0, raw_stock_cap) if np.isfinite(raw_stock_cap) else 0.0
+        sector_cap = max(0.0, raw_sector_cap) if np.isfinite(raw_sector_cap) else 0.0
+        missing_sector_cap = min(sector_cap, stock_cap)
 
         weights_df = weights_df.copy()
-        total = weights_df['weight'].sum()
-        if total is None or total == 0:
+        weights_arr = pd.to_numeric(weights_df['weight'], errors='coerce').to_numpy(
+            dtype=np.float64, na_value=np.nan, copy=False
+        )
+        # Treat non-finite (+inf, -inf, NaN) and non-positive entries as 0.0.
+        weights_arr = np.where(np.isfinite(weights_arr) & (weights_arr > 0.0), weights_arr, 0.0)
+        total = float(weights_arr.sum())
+        if not np.isfinite(total) or total <= 0.0:
             return weights_df
 
         # Normalize to 1 so caps are comparable across calls.
-        weights_df['weight'] = weights_df['weight'] / total
+        weights_arr = weights_arr / total
 
-        has_sector = 'sector' in weights_df.columns
-        for _ in range(50):
-            changed = False
+        if 'sector' not in weights_df.columns:
+            stock_caps_arr = np.full(len(weights_arr), stock_cap, dtype=np.float64)
+            weights_df['weight'] = self._redistribute_with_arrays(weights_arr, stock_caps_arr, 1.0)
+            return weights_df
 
-            # Sector-level cap: scale over-cap sectors down and redistribute
-            # the freed weight to under-cap sectors by remaining room.
-            if has_sector:
-                sec_tot = weights_df.groupby('sector', observed=True)['weight'].transform('sum')
-                over_sec = sec_tot > max_sector_weight
-                if over_sec.any():
-                    changed = True
-                    weights_df.loc[over_sec, 'weight'] *= max_sector_weight / sec_tot[over_sec]
-                    under_sec = ~over_sec
-                    if under_sec.any():
-                        under_tot = weights_df.loc[under_sec].groupby(
-                            'sector', observed=True
-                        )['weight'].transform('sum')
-                        room = (max_sector_weight - under_tot).clip(lower=0)
-                        freed = float((sec_tot[over_sec] - max_sector_weight).sum())
-                        room_sum = float(room.sum())
-                        if room_sum > 0 and freed > 0:
-                            nonzero = under_tot > 0
-                            # Allocation per sector is proportional to its
-                            # remaining room, never exceeding that room.
-                            boost = np.minimum(
-                                freed * room / room_sum, room
-                            )
-                            factor = pd.Series(1.0, index=under_tot.index)
-                            factor[nonzero] = 1.0 + boost[nonzero] / under_tot[nonzero]
-                            weights_df.loc[under_sec, 'weight'] *= factor.values
+        # Two-stage water-filling:
+        # 1) Compute feasible sector-level target weights summing to 1 (or the
+        #    maximum feasible total), where each sector's cap is
+        #    min(max_sector_weight, n_positive_stocks * max_weight_per_stock).
+        #    Rows with missing sector are treated as singleton groups capped at
+        #    min(max_sector_weight, max_weight_per_stock).
+        # 2) Within each group, redistribute its target weight across stocks
+        #    subject to max_weight_per_stock.
+        missing_sentinel = object()
+        sector_series = weights_df['sector']
+        group_pos_map: Dict[Any, List[int]] = {}
+        for pos in range(len(weights_df)):
+            sec = sector_series.iloc[pos]
+            key = (missing_sentinel, pos) if pd.isna(sec) else sec
+            group_pos_map.setdefault(key, []).append(pos)
 
-            # Per-stock cap: redistribute excess proportionally.
-            over_stock = weights_df['weight'] > max_weight_per_stock
-            if over_stock.any():
-                changed = True
-                excess = float((weights_df.loc[over_stock, 'weight'] - max_weight_per_stock).sum())
-                weights_df.loc[over_stock, 'weight'] = max_weight_per_stock
-                below = ~over_stock
-                below_sum = float(weights_df.loc[below, 'weight'].sum())
-                if below.any() and below_sum > 0:
-                    weights_df.loc[below, 'weight'] += excess * (
-                        weights_df.loc[below, 'weight'] / below_sum
-                    )
+        n_groups = len(group_pos_map)
+        group_pos_list: List[np.ndarray] = []
+        group_weights_arr = np.empty(n_groups, dtype=np.float64)
+        group_caps_arr = np.empty(n_groups, dtype=np.float64)
 
-            if not changed:
-                break
+        for gid, (key, pos_list) in enumerate(group_pos_map.items()):
+            positions = np.asarray(pos_list, dtype=np.intp)
+            group_pos_list.append(positions)
+            sec_w = weights_arr[positions]
+            group_weights_arr[gid] = float(sec_w.sum())
+            if isinstance(key, tuple) and key[0] is missing_sentinel:
+                group_caps_arr[gid] = missing_sector_cap
+            else:
+                n_pos = int((sec_w > 0.0).sum())
+                group_caps_arr[gid] = min(sector_cap, n_pos * stock_cap)
 
+        target_group_weights = self._redistribute_with_arrays(
+            group_weights_arr, group_caps_arr, 1.0
+        )
+
+        final_weights = np.zeros(len(weights_df), dtype=np.float64)
+        for gid, positions in enumerate(group_pos_list):
+            sec_target = float(target_group_weights[gid])
+            sec_caps = np.full(len(positions), stock_cap, dtype=np.float64)
+            final_weights[positions] = self._redistribute_with_arrays(
+                weights_arr[positions], sec_caps, sec_target
+            )
+
+        weights_df['weight'] = final_weights
         return weights_df
 
     def _compute_min_variance_weights(self, 
