@@ -8,7 +8,13 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.data.data_store import DataStore
+from src.data import data_store as data_store_mod
+from src.data.data_store import (
+    DataStore,
+    _parse_date_to_iso,
+    _parse_date_to_ordinal,
+    get_data_store,
+)
 
 
 def _make_price_df(tickers, dates, seed=42):
@@ -90,7 +96,7 @@ def test_init_database_creates_indexes_wal_and_idempotent_migration(tmp_path):
             ).fetchall()
         }
         assert "idx_news_articles_ticker_pubdate" in indexes
-        assert "idx_news_fetch_log_ticker_range" in indexes
+        assert "idx_news_fetch_log_ticker_range" not in indexes
 
 
 def test_save_and_get_price_data_hygiene_dedup_and_large_ticker_chunking(tmp_path):
@@ -351,3 +357,235 @@ def test_news_ranges_index_plan_sp500_kwargs_and_storage_stats(tmp_path):
     assert stats["total_files"] == 2
     assert stats["price_records"] == 0
     assert stats["total_size_mb"] > 0.0
+
+
+def test_get_data_store_resolves_relative_base_dir_against_project_root(tmp_path, monkeypatch):
+    fake_root = tmp_path / "repo_root"
+    fake_root.mkdir()
+    other_cwd = tmp_path / "scripts_dir"
+    other_cwd.mkdir()
+
+    monkeypatch.setattr(data_store_mod, "_PROJECT_ROOT", fake_root)
+    monkeypatch.setattr(data_store_mod, "_data_store", None)
+    monkeypatch.setattr(data_store_mod, "_data_store_config", {})
+    monkeypatch.chdir(other_cwd)
+
+    store = get_data_store("data")
+    assert store.db_path == fake_root / "data" / "finrl_trading.db"
+    assert not (other_cwd / "data").exists()
+
+
+def test_mixed_date_formats_and_mixed_tz_offsets_preserved_in_utc(tmp_path):
+    store = DataStore(str(tmp_path))
+
+    # Mixed date string formats in save_price_data must NOT drop rows
+    price_df = pd.DataFrame(
+        {
+            "tic": ["AAPL", "AAPL", "MSFT", "MSFT"],
+            "datadate": [
+                "2024-01-02",
+                "2024-01-03 00:00:00",
+                "2024-01-02T23:00:00-05:00",  # 2024-01-03 04:00:00 UTC
+                "2024-07-02T10:00:00-04:00",  # 2024-07-02 14:00:00 UTC
+            ],
+            "prcod": [100.0, 101.0, 200.0, 205.0],
+            "prccd": [101.0, 102.0, 201.0, 206.0],
+        }
+    )
+    assert store.save_price_data(price_df) == 4
+    loaded = store.get_price_data(["AAPL", "MSFT"], "2024-01-01", "2024-12-31")
+    assert list(zip(loaded["tic"], loaded["datadate"])) == [
+        ("AAPL", "2024-01-02"),
+        ("AAPL", "2024-01-03"),
+        ("MSFT", "2024-01-03"),
+        ("MSFT", "2024-07-02"),
+    ]
+
+    # _parse_date_to_iso / _parse_date_to_ordinal also convert tz-aware to UTC
+    assert _parse_date_to_iso("2024-01-02T23:00:00-05:00") == "2024-01-03"
+    assert _parse_date_to_ordinal("2024-01-02T23:00:00-05:00") == _parse_date_to_ordinal("2024-01-03")
+
+    # _save_raw_payload handles mixed formats AND mixed tz offsets without dropping or crashing
+    raw_df = pd.DataFrame(
+        {
+            "date": [
+                "2024-01-02",
+                "2024-01-03 00:00:00",
+                "2024-07-02T10:00:00-04:00",
+                "2024-07-03T23:00:00-05:00",
+            ],
+            "val": [1.0, 2.0, 3.0, 4.0],
+        }
+    )
+    ver = store._save_raw_payload("FMP", "AAPL", "income", "2024-01-01", "2024-12-31", raw_df)
+    assert ver == "raw_income_AAPL"
+    rows = store.get_raw_payload("AAPL", "income", "2024-01-01", "2024-12-31", "FMP")
+    assert [r["date"] for r in rows] == [
+        "2024-01-02",
+        "2024-01-03",
+        "2024-07-02",
+        "2024-07-04",
+    ]
+
+
+def test_save_price_data_skips_nat_in_datetime_index(tmp_path):
+    store = DataStore(str(tmp_path))
+    df = pd.DataFrame(
+        {"tic": ["AAPL", "AAPL"], "prcod": [100.0, 102.0], "prccd": [101.0, 103.0]},
+        index=pd.DatetimeIndex(["2024-01-02", pd.NaT]),
+    )
+    assert store.save_price_data(df) == 1
+    out = store.get_price_data(["AAPL"], "2024-01-01", "2024-01-10")
+    assert len(out) == 1
+    assert out["datadate"].iloc[0] == "2024-01-02"
+
+
+def test_missing_scalars_never_persist_or_query_literal_nat_or_nan(tmp_path):
+    store = DataStore(str(tmp_path))
+
+    fund_df = pd.DataFrame(
+        {
+            "tic": ["AAPL", "MSFT"],
+            "datadate": ["2024-03-31", "2024-03-31"],
+            "gsector": [pd.NaT, np.datetime64("NaT")],
+            "filing_date": [pd.NaT, np.datetime64("NaT")],
+            "accepted_date": [np.nan, float("nan")],
+            "pe": [15.0, 20.0],
+        }
+    )
+    assert store.save_fundamental_data(fund_df) == 2
+    with sqlite3.connect(store.db_path) as conn:
+        rows = conn.execute(
+            "SELECT ticker, gsector, filing_date, accepted_date FROM fundamental_data ORDER BY ticker"
+        ).fetchall()
+    assert rows == [("AAPL", None, None, None), ("MSFT", None, None, None)]
+
+    # np.nan / float('nan') / pd.NaT in tickers must never query or return phantom "nan"/"NaT"
+    assert store.save_price_data(pd.DataFrame({"tic": ["AAPL"], "datadate": ["2024-01-02"], "prcod": [100.0]})) == 1
+    mixed_tickers = ["AAPL", "MSFT", np.nan, float("nan"), pd.NaT, np.datetime64("NaT"), None, pd.NA]
+    out_p = store.get_price_data(mixed_tickers, "2024-01-01", "2024-01-10")
+    assert out_p["tic"].tolist() == ["AAPL"]
+    out_f = store.get_fundamental_data(mixed_tickers)
+    assert out_f["tic"].tolist() == ["AAPL", "MSFT"]
+    assert store.get_price_data([np.nan, pd.NaT], "2024-01-01", "2024-01-10").empty
+    assert store.get_fundamental_data([np.nan, pd.NaT]).empty
+
+    bulk = store.get_missing_price_dates_bulk(
+        pd.DataFrame({"tickers": ["AAPL", np.nan, pd.NaT], "dateFirstAdded": [None, "2024-01-01", None]}),
+        "2024-01-02",
+        "2024-01-02",
+    )
+    assert list(bulk.keys()) == ["AAPL"]
+    assert bulk["AAPL"] == []
+
+
+def test_float_validation_rejects_object_bool_complex_and_datetime_timedelta(tmp_path):
+    store = DataStore(str(tmp_path))
+
+    bad_series = [
+        ("dt_naive", pd.Series(pd.to_datetime(["2024-01-02"]))),
+        ("dt_tz", pd.Series(pd.to_datetime(["2024-01-02"], utc=True))),
+        ("td", pd.Series(pd.to_timedelta(["1D"]))),
+        ("obj_bool", pd.Series([True, None], dtype=object)),
+        ("obj_np_bool", pd.Series([np.bool_(True), 1.0], dtype=object)),
+        ("obj_complex", pd.Series([1 + 2j, None], dtype=object)),
+        ("obj_np_complex", pd.Series([np.complex128(1 + 2j), 1.0], dtype=object)),
+    ]
+    for _, s in bad_series:
+        with pytest.raises(ValueError):
+            store.save_price_data(pd.DataFrame({"tic": ["AAPL"], "datadate": ["2024-01-02"], "prcod": s}))
+
+    # Clean object-dtype floats with None still succeed
+    ok_df = pd.DataFrame(
+        {
+            "tic": ["AAPL", "MSFT"],
+            "datadate": ["2024-01-02", "2024-01-02"],
+            "prcod": pd.Series([100.5, None], dtype=object),
+        }
+    )
+    assert store.save_price_data(ok_df) == 2
+
+
+def test_get_missing_news_ranges_normalizes_dates_and_uses_autoindex_seek(tmp_path):
+    store = DataStore(str(tmp_path))
+    store.save_news_fetch_range("AAPL", "2024-01-10", "2024-01-15", 5)
+
+    # Timestamped string and pd.Timestamp inputs must match canonical YYYY-MM-DD rows
+    assert store.get_missing_news_ranges("AAPL", "2024-01-10 00:00:00", "2024-01-12 23:59:59") == []
+    assert store.get_missing_news_ranges("AAPL", pd.Timestamp("2024-01-10"), pd.Timestamp("2024-01-15")) == []
+    assert store.get_missing_news_ranges(
+        "AAPL", pd.Timestamp("2024-01-08 12:00:00"), pd.Timestamp("2024-01-18 00:00:00")
+    ) == [("2024-01-08", "2024-01-09"), ("2024-01-16", "2024-01-18")]
+    # Tz-aware timestamp converts to UTC date
+    assert store.get_missing_news_ranges("AAPL", "2024-01-09T23:00:00-05:00", "2024-01-15") == []
+
+    # Verify EXPLAIN QUERY PLAN seeks on the UNIQUE(ticker, start_date, end_date) autoindex
+    with sqlite3.connect(store.db_path) as conn:
+        plan = conn.execute(
+            """
+            EXPLAIN QUERY PLAN
+            SELECT start_date, end_date
+            FROM news_fetch_log
+            WHERE ticker = ?
+              AND start_date <= ?
+              AND end_date >= ?
+            ORDER BY start_date
+            """,
+            ("AAPL", "2024-01-15", "2024-01-10"),
+        ).fetchall()
+    plan_text = " ".join(str(row[3]) for row in plan)
+    assert "sqlite_autoindex_news_fetch_log_1" in plan_text
+    assert "start_date<?" in plan_text
+    assert "SCAN news_fetch_log" not in plan_text
+
+
+def test_alter_table_duplicate_column_race_ignored_but_other_errors_raised(tmp_path, monkeypatch):
+    store = DataStore(str(tmp_path))
+    real_connect = store._connect
+
+    class _FakeCursor:
+        def fetchall(self):
+            return []
+
+        def fetchone(self):
+            return ("wal",)
+
+    class _DupColConn:
+        def execute(self, sql, *args, **kwargs):
+            if sql.startswith("ALTER TABLE fundamental_data ADD COLUMN"):
+                raise sqlite3.OperationalError("duplicate column name: filing_date")
+            return _FakeCursor()
+
+        def commit(self):
+            pass
+
+    class _OtherErrConn:
+        def execute(self, sql, *args, **kwargs):
+            if sql.startswith("ALTER TABLE fundamental_data ADD COLUMN"):
+                raise sqlite3.OperationalError("database is locked")
+            return _FakeCursor()
+
+        def commit(self):
+            pass
+
+    import contextlib
+
+    @contextlib.contextmanager
+    def dup_connect():
+        yield _DupColConn()
+
+    @contextlib.contextmanager
+    def locked_connect():
+        yield _OtherErrConn()
+
+    # Concurrent duplicate column migration should succeed cleanly
+    monkeypatch.setattr(store, "_connect", dup_connect)
+    store._init_database()
+
+    # Non-duplicate OperationalError must propagate
+    monkeypatch.setattr(store, "_connect", locked_connect)
+    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+        store._init_database()
+
+    monkeypatch.setattr(store, "_connect", real_connect)
+

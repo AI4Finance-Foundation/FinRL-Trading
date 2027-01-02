@@ -34,6 +34,7 @@ from src.data.trading_calendar import (
 
 logger = logging.getLogger(__name__)
 
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _SQLITE_IN_CHUNK_SIZE = 500
 _REAL_SCALARS = (int, float, np.floating, np.integer)
 
@@ -102,12 +103,28 @@ def _iter_chunks(items: Sequence[str], chunk_size: int = _SQLITE_IN_CHUNK_SIZE) 
         yield list(items[idx : idx + chunk_size])
 
 
+def _is_missing_scalar(v: Any) -> bool:
+    """Return True for scalar missing sentinels (None, pd.NA, pd.NaT, NaN, datetime64 NaT)."""
+    if v is None or v is pd.NA or v is pd.NaT:
+        return True
+    t = type(v)
+    if t is str or t is int:
+        return False
+    if t is float:
+        return math.isnan(v)
+    if isinstance(v, (float, np.floating)):
+        return math.isnan(float(v))
+    if isinstance(v, np.datetime64):
+        return bool(np.isnat(v))
+    return False
+
+
 def _dedup_preserve_order(items: Iterable[Any]) -> List[str]:
     """Convert iterable to deduplicated list of strings preserving first-seen order."""
     seen: Set[str] = set()
     out: List[str] = []
     for item in items:
-        if item is None or item is pd.NA:
+        if _is_missing_scalar(item):
             continue
         s = str(item)
         if s not in seen:
@@ -117,8 +134,8 @@ def _dedup_preserve_order(items: Iterable[Any]) -> List[str]:
 
 
 def _parse_date_to_iso(value: Any) -> Optional[str]:
-    """Normalize a date-like value to YYYY-MM-DD or None without warnings."""
-    if value is None or value is pd.NA:
+    """Normalize a date-like value to YYYY-MM-DD (UTC) or None without warnings."""
+    if _is_missing_scalar(value):
         return None
     if type(value) is str:
         raw = value.strip()
@@ -136,12 +153,14 @@ def _parse_date_to_iso(value: Any) -> Optional[str]:
         return None
     if pd.isna(ts):
         return None
+    if ts.tzinfo is not None:
+        ts = ts.tz_convert("UTC").tz_localize(None)
     return ts.strftime("%Y-%m-%d")
 
 
 def _parse_date_to_ordinal(value: Any) -> Optional[int]:
-    """Parse a date-like value to Gregorian ordinal integer, or None if invalid."""
-    if value is None or value is pd.NA:
+    """Parse a date-like value to Gregorian ordinal integer (UTC), or None if invalid."""
+    if _is_missing_scalar(value):
         return None
     if type(value) is str:
         raw = value.strip()
@@ -158,6 +177,8 @@ def _parse_date_to_ordinal(value: Any) -> Optional[int]:
         return None
     if pd.isna(ts):
         return None
+    if ts.tzinfo is not None:
+        ts = ts.tz_convert("UTC").tz_localize(None)
     return ts.date().toordinal()
 
 
@@ -176,22 +197,20 @@ def _normalize_date_series_to_iso(series: pd.Series) -> List[Optional[str]]:
     vals = series.tolist()
     all_iso = True
     for v in vals:
-        if v is None or v is pd.NA:
-            continue
         if type(v) is str:
             if len(v) == 10 and v[4] == "-" and v[7] == "-":
                 continue
             all_iso = False
             break
+        if _is_missing_scalar(v):
+            continue
         all_iso = False
         break
 
     if all_iso:
         out: List[Optional[str]] = []
         for v in vals:
-            if v is None or v is pd.NA:
-                out.append(None)
-            else:
+            if type(v) is str:
                 s = v.strip()
                 if len(s) == 10 and s[4] == "-" and s[7] == "-":
                     try:
@@ -201,9 +220,13 @@ def _normalize_date_series_to_iso(series: pd.Series) -> List[Optional[str]]:
                         out.append(None)
                 else:
                     out.append(_parse_date_to_iso(s))
+            elif _is_missing_scalar(v):
+                out.append(None)
+            else:
+                out.append(_parse_date_to_iso(v))
         return out
 
-    parsed = pd.to_datetime(series, errors="coerce")
+    parsed = pd.to_datetime(series, format="mixed", utc=True, errors="coerce")
     dt = pd.DatetimeIndex(parsed)
     if dt.tz is not None:
         dt = dt.tz_convert("UTC").tz_localize(None)
@@ -216,21 +239,27 @@ def _series_to_optional_float_list(series: pd.Series, col_name: str) -> List[Opt
     if n == 0:
         return []
     dtype = series.dtype
-    if pd.api.types.is_complex_dtype(dtype) or pd.api.types.is_bool_dtype(dtype):
+    if (
+        pd.api.types.is_complex_dtype(dtype)
+        or pd.api.types.is_bool_dtype(dtype)
+        or pd.api.types.is_datetime64_any_dtype(dtype)
+        or pd.api.types.is_timedelta64_dtype(dtype)
+        or isinstance(dtype, pd.CategoricalDtype)
+    ):
         raise ValueError(f"Column {col_name!r} must be real numeric, got {dtype}")
+    if dtype == object:
+        for v in series.tolist():
+            if isinstance(v, (bool, np.bool_, complex, np.complexfloating)):
+                raise ValueError(
+                    f"Column {col_name!r} must be real numeric, got {type(v).__name__}"
+                )
     if dtype == np.float64:
         arr = series.to_numpy(copy=False)
-    elif isinstance(dtype, pd.CategoricalDtype):
-        raise ValueError(f"Column {col_name!r} must be real numeric, got categorical")
     else:
         try:
             arr = series.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"Column {col_name!r} contains non-numeric values") from exc
-
-    # Check object arrays for stray complex / bool scalars
-    if arr.dtype == object:
-        raise ValueError(f"Column {col_name!r} contains unsupported values")
 
     if np.isfinite(arr).all():
         return arr.tolist()
@@ -245,11 +274,9 @@ def _series_to_optional_str_list(series: pd.Series) -> List[Optional[str]]:
     vals = series.tolist()
     out: List[Optional[str]] = []
     for v in vals:
-        if v is None or v is pd.NA:
-            out.append(None)
-        elif type(v) is str:
+        if type(v) is str:
             out.append(v if v != "" else None)
-        elif isinstance(v, float) and math.isnan(v):
+        elif _is_missing_scalar(v):
             out.append(None)
         else:
             s = str(v)
@@ -259,7 +286,7 @@ def _series_to_optional_str_list(series: pd.Series) -> List[Optional[str]]:
 
 def _sanitize_json_value(val: Any) -> Any:
     """Recursively convert pandas/numpy values to valid strict JSON primitives."""
-    if val is None or val is pd.NA or val is pd.NaT:
+    if _is_missing_scalar(val):
         return None
     t = type(val)
     if t is str or t is int or t is bool:
@@ -495,25 +522,28 @@ class DataStore:
             for col_def in ("filing_date TEXT", "accepted_date TEXT"):
                 col_name = col_def.split()[0]
                 if col_name not in existing_cols:
-                    conn.execute(f"ALTER TABLE fundamental_data ADD COLUMN {col_def}")
+                    try:
+                        conn.execute(f"ALTER TABLE fundamental_data ADD COLUMN {col_def}")
+                    except sqlite3.OperationalError as exc:
+                        if "duplicate column name" not in str(exc).lower():
+                            raise
                     existing_cols.add(col_name)
 
             for col in _NEW_FUNDAMENTAL_COLS:
                 if col not in existing_cols:
-                    conn.execute(f"ALTER TABLE fundamental_data ADD COLUMN {col} REAL")
+                    try:
+                        conn.execute(f"ALTER TABLE fundamental_data ADD COLUMN {col} REAL")
+                    except sqlite3.OperationalError as exc:
+                        if "duplicate column name" not in str(exc).lower():
+                            raise
                     existing_cols.add(col)
 
-            # Secondary indexes for range and sorted queries
+            # Secondary index for news_articles range + recency ordering
+            # (news_fetch_log already has UNIQUE(ticker, start_date, end_date) autoindex)
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_news_articles_ticker_pubdate
                 ON news_articles(ticker, published_date DESC, published_datetime DESC)
-                """
-            )
-            conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_news_fetch_log_ticker_range
-                ON news_fetch_log(ticker, start_date, end_date)
                 """
             )
 
@@ -556,7 +586,7 @@ class DataStore:
             dt_idx = work.index
             if dt_idx.tz is not None:
                 dt_idx = dt_idx.tz_convert("UTC").tz_localize(None)
-            dates = [v.strftime("%Y-%m-%d") for v in dt_idx]
+            dates = [None if pd.isna(v) else v.strftime("%Y-%m-%d") for v in dt_idx]
         else:
             dates = [None] * n_rows
 
@@ -809,16 +839,20 @@ class DataStore:
         if req_start_ord is None or req_end_ord is None or req_start_ord > req_end_ord:
             return []
 
+        req_start_str = _date.fromordinal(req_start_ord).isoformat()
+        req_end_str = _date.fromordinal(req_end_ord).isoformat()
+
         with self._connect() as conn:
             rows = conn.execute(
                 """
                 SELECT start_date, end_date
                 FROM news_fetch_log
                 WHERE ticker = ?
-                  AND NOT (end_date < ? OR start_date > ?)
+                  AND start_date <= ?
+                  AND end_date >= ?
                 ORDER BY start_date
                 """,
-                (ticker, start_date, end_date),
+                (ticker, req_end_str, req_start_str),
             ).fetchall()
 
         existing_ranges: List[Tuple[int, int]] = []
@@ -1028,7 +1062,7 @@ class DataStore:
             if "dateFirstAdded" in tickers.columns:
                 dfa_vals = tickers["dateFirstAdded"].tolist()
                 for t_raw, dfa_raw in zip(raw_tickers, dfa_vals):
-                    if t_raw is not None and t_raw is not pd.NA:
+                    if not _is_missing_scalar(t_raw):
                         date_first_added_map[str(t_raw)] = dfa_raw
         else:
             tickers_list = _dedup_preserve_order(tickers)
@@ -1294,17 +1328,21 @@ class DataStore:
             return None
 
         try:
-            dt_col = pd.to_datetime(obj_to_store[date_column], errors="coerce")
+            dt_col = pd.to_datetime(
+                obj_to_store[date_column],
+                format="mixed",
+                utc=True,
+                errors="coerce",
+            )
+            dt_idx = pd.DatetimeIndex(dt_col)
+            if dt_idx.tz is not None:
+                dt_idx = dt_idx.tz_convert("UTC").tz_localize(None)
+            obj_to_store[date_column] = dt_idx
         except Exception:
             logger.warning(
                 f"Failed to parse date column '{date_column}' for raw payload {payload} ({source})"
             )
             return None
-
-        dt_idx = pd.DatetimeIndex(dt_col)
-        if dt_idx.tz is not None:
-            dt_idx = dt_idx.tz_convert("UTC").tz_localize(None)
-        obj_to_store[date_column] = dt_idx
 
         obj_to_store = obj_to_store.dropna(subset=[date_column])
         if obj_to_store.empty:
@@ -1708,7 +1746,7 @@ def get_data_store(base_dir: Optional[str] = None) -> DataStore:
 
     resolved_base_dir = Path(base_dir)
     if not resolved_base_dir.is_absolute():
-        resolved_base_dir = Path.cwd() / resolved_base_dir
+        resolved_base_dir = _PROJECT_ROOT / resolved_base_dir
 
     current_config = {"base_dir": str(resolved_base_dir)}
     if _data_store is None or _data_store_config != current_config:
