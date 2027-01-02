@@ -1,0 +1,233 @@
+import math
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from src.strategies.adaptive_rotation.config_loader import load_config
+from src.strategies.adaptive_rotation.risk_manager import (
+    PositionState,
+    RiskManager,
+    activate_cooldown,
+    check_absolute_stop,
+    check_position_stops,
+    check_trailing_stop,
+    is_symbol_in_cooldown,
+    update_position_peaks,
+)
+
+
+def test_absolute_and_trailing_stops_handle_zero_negative_and_non_finite_prices():
+    # Zero / negative / non-finite reference prices must never raise ZeroDivisionError
+    for bad_ref in (0.0, -100.0, float("nan"), float("inf"), float("-inf"), True):
+        triggered, loss = check_absolute_stop(bad_ref, 90.0, -0.05)
+        assert triggered is False
+        assert math.isnan(loss)
+
+        triggered_t, loss_t = check_trailing_stop(bad_ref, 90.0, -0.10)
+        assert triggered_t is False
+        assert math.isnan(loss_t)
+
+    # Negative / non-finite current price or threshold returns (False, nan)
+    for bad_cur in (-1.0, float("nan"), float("inf"), float("-inf"), True):
+        triggered, loss = check_absolute_stop(100.0, bad_cur, -0.05)
+        assert triggered is False
+        assert math.isnan(loss)
+
+        triggered_t, loss_t = check_trailing_stop(110.0, bad_cur, -0.10)
+        assert triggered_t is False
+        assert math.isnan(loss_t)
+
+    for bad_thr in (float("nan"), float("inf"), float("-inf"), True):
+        triggered, loss = check_absolute_stop(100.0, 90.0, bad_thr)
+        assert triggered is False
+        assert math.isnan(loss)
+
+    # Bankruptcy price current_price == 0.0 is a valid -100% total loss and triggers stop
+    triggered, loss = check_absolute_stop(100.0, 0.0, -0.05)
+    assert triggered is True
+    assert loss == pytest.approx(-1.0)
+
+    triggered_t, loss_t = check_trailing_stop(110.0, 0.0, -0.10)
+    assert triggered_t is True
+    assert loss_t == pytest.approx(-1.0)
+
+
+def test_check_position_stops_priority_and_corrupted_reference_isolation():
+    dt = pd.Timestamp("2024-02-01")
+
+    # Both triggered -> absolute takes priority
+    pos = PositionState("AAPL", dt, 100.0, 110.0, dt)
+    sig = check_position_stops("AAPL", pos, 94.0, dt, -0.05, -0.10)
+    assert sig is not None
+    assert sig.trigger_type == "absolute"
+    assert sig.loss_from_entry_pct == pytest.approx(-0.06)
+    assert sig.loss_from_peak_pct == pytest.approx((94.0 - 110.0) / 110.0)
+
+    # Corrupted peak_price == 0.0 must NOT crash when absolute stop triggers
+    pos_bad_peak = PositionState("AAPL", dt, 100.0, 0.0, dt)
+    sig_abs = check_position_stops("AAPL", pos_bad_peak, 94.0, dt, -0.05, -0.10)
+    assert sig_abs is not None
+    assert sig_abs.trigger_type == "absolute"
+    assert math.isnan(sig_abs.loss_from_peak_pct)
+
+    # Corrupted entry_price == 0.0 must NOT crash when trailing stop triggers
+    pos_bad_entry = PositionState("AAPL", dt, 0.0, 110.0, dt)
+    sig_trail = check_position_stops("AAPL", pos_bad_entry, 95.0, dt, -0.05, -0.10)
+    assert sig_trail is not None
+    assert sig_trail.trigger_type == "trailing"
+    assert math.isnan(sig_trail.loss_from_entry_pct)
+    assert sig_trail.loss_from_peak_pct == pytest.approx((95.0 - 110.0) / 110.0)
+
+    # Non-finite current price returns None
+    assert check_position_stops("AAPL", pos, float("nan"), dt, -0.05, -0.10) is None
+    assert check_position_stops("AAPL", pos, float("inf"), dt, -0.05, -0.10) is None
+
+
+def test_update_peak_rejects_non_finite_and_non_positive_and_repairs_bad_peak():
+    dt = pd.Timestamp("2024-02-01")
+    pos = PositionState("AAPL", dt, 100.0, 100.0, dt)
+
+    # +inf / NaN / 0 / negative must never poison peak_price
+    for bad in (float("inf"), float("-inf"), float("nan"), 0.0, -50.0, True):
+        assert pos.update_peak(bad, dt) is False
+        assert pos.peak_price == 100.0
+        assert pos.peak_date == dt
+
+    # Higher finite price updates peak
+    dt2 = pd.Timestamp("2024-02-08")
+    assert pos.update_peak(115.0, dt2) is True
+    assert pos.peak_price == 115.0
+    assert pos.peak_date == dt2
+
+    # Equal/lower price does not update
+    assert pos.update_peak(115.0, pd.Timestamp("2024-02-15")) is False
+    assert pos.peak_date == dt2
+
+    # Corrupted initial peak is safely repaired by a valid positive finite price
+    bad_pos = PositionState("MSFT", dt, 100.0, float("nan"), dt)
+    assert bad_pos.update_peak(99.0, dt2) is True
+    assert bad_pos.peak_price == 99.0
+    assert bad_pos.peak_date == dt2
+
+
+def test_cooldown_timezone_safety_peak_freeze_expiry_and_zero_weeks():
+    dt_tz = pd.Timestamp("2024-02-01", tz="America/New_York")
+    dt_naive = pd.Timestamp("2024-02-01")
+    cd_until_tz = activate_cooldown("AAPL", dt_tz, cooldown_weeks=2)
+    assert cd_until_tz == pd.Timestamp("2024-02-15")
+    assert cd_until_tz.tzinfo is None
+
+    # Mixed tz-naive vs tz-aware cooldown comparison must not raise TypeError
+    assert is_symbol_in_cooldown("AAPL", {"AAPL": pd.Timestamp("2024-02-15", tz="UTC")}, dt_naive) is True
+    assert is_symbol_in_cooldown("AAPL", {"AAPL": pd.Timestamp("2024-02-01", tz="UTC")}, dt_naive) is False
+    assert is_symbol_in_cooldown("AAPL", {"AAPL": pd.NaT}, dt_naive) is False
+
+    pos_cd = PositionState("AAPL", dt_naive, 100.0, 110.0, dt_naive)
+    pos_cd.in_cooldown = True
+    pos_cd.cooldown_until = pd.Timestamp("2024-02-15")
+    assert pos_cd.is_in_cooldown(pd.Timestamp("2024-02-14 23:59:59", tz="UTC")) is True
+    assert pos_cd.is_in_cooldown(pd.Timestamp("2024-02-15 00:00:00", tz="UTC")) is False
+
+    # Cooldown position peak_price must NOT be updated during cooldown, and stale flag clears after expiry
+    rm = RiskManager(absolute_threshold=-0.05, trailing_threshold=-0.10, cooldown_weeks=2)
+
+    res_during = rm.check_stops({"AAPL": pos_cd}, {"AAPL": 50.0}, pd.Timestamp("2024-02-08"))
+    assert len(res_during.triggered_stops) == 0
+    assert "AAPL" in res_during.cooldowns_active
+    assert res_during.updated_positions["AAPL"].peak_price == 110.0  # frozen during cooldown
+    assert res_during.updated_positions["AAPL"].in_cooldown is True
+
+    # On exact cooldown_until boundary (2024-02-15), cooldown expires and stale flag is cleared
+    res_after = rm.check_stops({"AAPL": pos_cd}, {"AAPL": 108.0}, pd.Timestamp("2024-02-15"))
+    assert len(res_after.triggered_stops) == 0
+    assert "AAPL" not in res_after.cooldowns_active
+    assert res_after.updated_positions["AAPL"].in_cooldown is False
+    assert res_after.updated_positions["AAPL"].cooldown_until is None
+    assert res_after.updated_positions["AAPL"].peak_price == 110.0
+
+    # Input PositionState must remain completely unmutated
+    assert pos_cd.in_cooldown is True
+    assert pos_cd.cooldown_until == pd.Timestamp("2024-02-15")
+
+    # cooldown_weeks == 0 triggers stop without setting stale in_cooldown
+    rm0 = RiskManager(absolute_threshold=-0.05, trailing_threshold=-0.10, cooldown_weeks=0)
+    pos_ok = rm0.create_position("MSFT", dt_naive, 100.0)
+    res0 = rm0.check_stops({"MSFT": pos_ok}, {"MSFT": 90.0}, dt_naive)
+    assert len(res0.triggered_stops) == 1
+    assert res0.updated_positions["MSFT"].in_cooldown is False
+    assert "MSFT" not in res0.cooldowns_active
+
+
+def test_validation_and_from_config_respects_enabled_flags():
+    with pytest.raises(ValueError):
+        RiskManager(absolute_threshold=0.01)
+    with pytest.raises(ValueError):
+        RiskManager(trailing_threshold=float("nan"))
+    with pytest.raises(ValueError):
+        RiskManager(cooldown_weeks=-1)
+    with pytest.raises(ValueError):
+        RiskManager(cooldown_weeks=True)
+    with pytest.raises(ValueError):
+        activate_cooldown("AAPL", "2024-02-01", -1)
+
+    rm = RiskManager()
+    with pytest.raises(ValueError):
+        rm.create_position("AAPL", "2024-02-01", 0.0)
+    with pytest.raises(ValueError):
+        rm.create_position("AAPL", "2024-02-01", float("inf"))
+
+    # from_config honors disabled stop rules
+    cfg_path = Path(__file__).parents[1] / "src" / "strategies" / "AdaptiveRotationConf_v1.2.2.yaml"
+    cfg = load_config(str(cfg_path))
+    cfg.stop_loss.absolute.enabled = False
+    cfg.stop_loss.trailing.enabled = True
+    rm_cfg = RiskManager.from_config(cfg)
+    assert rm_cfg.absolute_enabled is False
+    assert rm_cfg.trailing_enabled is True
+
+    dt = pd.Timestamp("2024-02-01")
+    pos = rm_cfg.create_position("AAPL", dt, 100.0)
+    # -6% from entry/peak does NOT trigger trailing (-10%), and absolute (-5%) is disabled
+    res_abs_only = rm_cfg.check_stops({"AAPL": pos}, {"AAPL": 94.0}, dt)
+    assert len(res_abs_only.triggered_stops) == 0
+    # -20% triggers trailing (-10%) even with absolute disabled
+    res_trail = rm_cfg.check_stops({"AAPL": pos}, {"AAPL": 80.0}, dt)
+    assert len(res_trail.triggered_stops) == 1
+    assert res_trail.triggered_stops[0].trigger_type == "trailing"
+
+
+def test_check_stops_and_update_peaks_exact_equivalence_and_immutability():
+    rm = RiskManager(absolute_threshold=-0.05, trailing_threshold=-0.10, cooldown_weeks=2)
+    rng = np.random.default_rng(7)
+    n = 200
+    dates = pd.date_range("2022-01-07", periods=40, freq="W-FRI")
+    syms = [f"SYM{i:03d}" for i in range(n)]
+    positions = {
+        s: rm.create_position(s, dates[0], float(100.0 + rng.uniform(-10.0, 10.0)))
+        for s in syms
+    }
+    orig_entry = {s: (p.entry_price, p.peak_price, p.in_cooldown, p.cooldown_until) for s, p in positions.items()}
+
+    cur_positions = positions
+    for dt in dates:
+        px = {s: float(90.0 + rng.uniform(0.0, 30.0)) for s in syms}
+        # Reference two-pass check using standalone helpers
+        ref_peaks = update_position_peaks(cur_positions, px, dt)
+        expected_stops = []
+        for s, p in ref_peaks.items():
+            if p.is_in_cooldown(dt):
+                continue
+            sig = check_position_stops(s, p, px[s], dt, rm.absolute_threshold, rm.trailing_threshold)
+            if sig is not None:
+                expected_stops.append(s)
+
+        res = rm.check_stops(cur_positions, px, dt)
+        assert res.get_stopped_symbols() == expected_stops
+        cur_positions = res.updated_positions
+
+    # Original input positions must never have been mutated
+    for s, snap in orig_entry.items():
+        p = positions[s]
+        assert (p.entry_price, p.peak_price, p.in_cooldown, p.cooldown_until) == snap
