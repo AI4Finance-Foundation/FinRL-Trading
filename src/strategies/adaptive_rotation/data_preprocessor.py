@@ -194,18 +194,17 @@ def aggregate_daily_to_weekly(
     )
     
     if method == "last_available":
-        # For each week end, aggregate data from previous week
+        # For each week end, aggregate data from its ISO week (Monday..week_end)
         for i, week_end in enumerate(week_end_dates):
-            # Determine start of week
+            week_monday = week_end - pd.Timedelta(days=week_end.weekday())
             if i == 0:
-                # First week: use 7 days before
-                week_start = week_end - pd.Timedelta(days=7)
+                week_start = week_monday
             else:
-                # Subsequent weeks: use previous week end + 1 day
-                week_start = week_end_dates[i-1] + pd.Timedelta(days=1)
-            
-            # Get data for this week (up to and including week_end)
-            week_data = daily_df[(daily_df.index > week_start) & 
+                prev_week_end = week_end_dates[i - 1]
+                week_start = max(week_monday, prev_week_end + pd.Timedelta(days=1))
+
+            # Get data for this week (from week_start up to and including week_end)
+            week_data = daily_df[(daily_df.index >= week_start) &
                                  (daily_df.index <= week_end)]
             
             if not week_data.empty:
@@ -338,7 +337,9 @@ def align_symbols_to_common_dates(
             valid_mask &= df.notna().all(axis=1)
         
         common_dates = all_dates[valid_mask]
-        
+        if common_dates.empty:
+            raise ValueError("No common dates found")
+
         # Filter all DataFrames to common dates
         aligned_data = {
             symbol: df.loc[common_dates]
@@ -397,8 +398,11 @@ def get_data_as_of_date(
         sliced_df = df[mask].copy()
         
         # Apply lookback if specified
-        if lookback_periods is not None and lookback_periods > 0:
-            sliced_df = sliced_df.tail(lookback_periods)
+        if lookback_periods is not None:
+            if lookback_periods <= 0:
+                sliced_df = sliced_df.iloc[0:0]
+            else:
+                sliced_df = sliced_df.tail(lookback_periods)
         
         sliced_data[symbol] = sliced_df
     
@@ -715,17 +719,20 @@ class DataPreprocessor:
         if self.weekly_data is None:
             raise RuntimeError("Data not loaded. Call load_and_prepare() first.")
         
-        # Get data slice
+        # Get data slice up to as_of_date (apply lookback after pct_change)
         if as_of_date is not None:
-            data = self.get_data_as_of(as_of_date, lookback_periods)
+            data = self.get_data_as_of(as_of_date, lookback_periods=None)
         else:
             data = self.weekly_data
-        
-        # Calculate returns
+
+        # Calculate returns and apply return lookback window
         returns = {}
         for symbol, df in data.items():
-            returns[symbol] = df["close"].pct_change()
-        
+            ret = df["close"].pct_change()
+            if lookback_periods is not None:
+                ret = ret.iloc[0:0] if lookback_periods <= 0 else ret.tail(lookback_periods)
+            returns[symbol] = ret
+
         return returns
 
 
