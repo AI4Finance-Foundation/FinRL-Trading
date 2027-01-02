@@ -14,37 +14,110 @@ Author: Adaptive Rotation Strategy Team
 Version: 1.2.1
 """
 
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from datetime import date as _date, datetime, timedelta
+from typing import Dict, List, Optional, Tuple, Union
+
+import numpy as np
 import pandas as pd
-from typing import Dict, List, Optional, Tuple
-from dataclasses import dataclass, field
-from datetime import timedelta
 
 from .config_loader import AdaptiveRotationConfig
+
+
+DateLike = Union[str, _date, datetime, pd.Timestamp, np.datetime64]
+_INF = math.inf
+_NAN = math.nan
+_MISSING = object()
+_REAL_SCALARS = (int, float, np.floating, np.integer)
+
+
+def _coerce_real_scalar(value: object) -> Optional[float]:
+    """Convert a non-bool real scalar (int/float/np.floating/np.integer) to float, else None."""
+    t = type(value)
+    if t is float:
+        return value
+    if t is int:
+        return float(value)
+    if isinstance(value, _REAL_SCALARS) and not isinstance(value, bool):
+        return float(value)
+    return None
+
+
+def _normalize_timestamp(value: DateLike) -> pd.Timestamp:
+    """Normalize a scalar date-like value to a validated pd.Timestamp, preserving tzinfo."""
+    if type(value) is pd.Timestamp:
+        if pd.isna(value):
+            raise ValueError(f"Invalid timestamp value: {value!r}")
+        return value
+
+    if value is None or isinstance(value, (list, tuple, set, dict, np.ndarray, pd.Index, pd.Series)):
+        raise ValueError(f"Expected a scalar date-like value, got {type(value).__name__}")
+
+    ts = pd.Timestamp(value)
+    if pd.isna(ts):
+        raise ValueError(f"Invalid timestamp value: {value!r}")
+    return ts
+
+
+def _timestamps_less(lhs: pd.Timestamp, rhs: pd.Timestamp) -> bool:
+    """Compare two validated Timestamps by exact instant, stripping tz only when mixed."""
+    if lhs.tzinfo is None and rhs.tzinfo is None:
+        return lhs < rhs
+    if lhs.tzinfo is not None and rhs.tzinfo is not None:
+        return lhs < rhs
+    if lhs.tzinfo is not None:
+        return lhs.tz_localize(None) < rhs
+    return lhs < rhs.tz_localize(None)
+
+
+def _validate_cooldown_weeks(cooldown_weeks: Union[int, float]) -> float:
+    """Validate non-negative finite cooldown duration in weeks."""
+    val = _coerce_real_scalar(cooldown_weeks)
+    if val is None or not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"cooldown_weeks must be finite and >= 0, got {cooldown_weeks!r}")
+    return val
+
+
+def _validate_threshold(threshold: float, name: str) -> float:
+    """Validate a finite non-positive stop-loss threshold."""
+    val = _coerce_real_scalar(threshold)
+    if val is None or not math.isfinite(val) or val > 0.0:
+        raise ValueError(f"{name} must be finite and <= 0, got {threshold!r}")
+    return val
+
+
+def _is_valid_positive_price(value: object) -> bool:
+    """Return True if value is a finite real number strictly greater than zero."""
+    fval = _coerce_real_scalar(value)
+    return fval is not None and 0.0 < fval < _INF
 
 
 # ============================================================================
 # Data Classes
 # ============================================================================
 
-@dataclass
+@dataclass(slots=True)
 class StopLossSignal:
     """Stop-loss trigger signal"""
     symbol: str
     trigger_type: str          # "absolute" | "trailing"
     trigger_date: pd.Timestamp
-    
+
     # Price levels
     entry_price: float
     current_price: float
     peak_price: float
-    
+
     # Loss metrics
     loss_from_entry_pct: float     # (current - entry) / entry
     loss_from_peak_pct: float      # (current - peak) / peak
-    
+
     # Threshold that was breached
     threshold_breached: float
-    
+
     def __str__(self) -> str:
         return (
             f"StopLoss[{self.symbol}]: {self.trigger_type} "
@@ -54,7 +127,7 @@ class StopLossSignal:
         )
 
 
-@dataclass
+@dataclass(slots=True)
 class PositionState:
     """State of a position for stop-loss tracking"""
     symbol: str
@@ -62,33 +135,50 @@ class PositionState:
     entry_price: float
     peak_price: float
     peak_date: pd.Timestamp
-    
+
     # Cooldown tracking
     in_cooldown: bool = False
     cooldown_until: Optional[pd.Timestamp] = None
-    
-    def update_peak(self, current_price: float, current_date: pd.Timestamp) -> bool:
+
+    def update_peak(self, current_price: float, current_date: DateLike) -> bool:
         """
-        Update peak price if current price is higher
-        
+        Update peak price if current price is finite, positive, and higher.
+
         Returns:
             True if peak was updated
         """
-        if current_price > self.peak_price:
-            self.peak_price = current_price
-            self.peak_date = current_date
+        price = _coerce_real_scalar(current_price)
+        if price is None or not (0.0 < price < _INF):
+            return False
+
+        if not _is_valid_positive_price(self.peak_price) or price > self.peak_price:
+            new_date = _normalize_timestamp(current_date)
+            self.peak_price = price
+            self.peak_date = new_date
             return True
         return False
-    
-    def is_in_cooldown(self, as_of_date: pd.Timestamp) -> bool:
+
+    def is_in_cooldown(self, as_of_date: DateLike) -> bool:
         """Check if position is in cooldown period"""
         if not self.in_cooldown:
             return False
-        
+
         if self.cooldown_until is None:
             return False
-        
-        return as_of_date < self.cooldown_until
+
+        cd_raw = self.cooldown_until
+        if type(cd_raw) is pd.Timestamp:
+            if pd.isna(cd_raw):
+                return False
+            cd_ts = cd_raw
+        else:
+            try:
+                cd_ts = _normalize_timestamp(cd_raw)
+            except ValueError:
+                return False
+
+        as_of_ts = _normalize_timestamp(as_of_date)
+        return _timestamps_less(as_of_ts, cd_ts)
 
 
 @dataclass
@@ -98,11 +188,11 @@ class RiskCheckResult:
     triggered_stops: List[StopLossSignal]
     updated_positions: Dict[str, PositionState]
     cooldowns_active: Dict[str, pd.Timestamp]  # symbol → cooldown_until
-    
+
     def has_stops(self) -> bool:
         """Check if any stops were triggered"""
         return len(self.triggered_stops) > 0
-    
+
     def get_stopped_symbols(self) -> List[str]:
         """Get list of symbols that triggered stops"""
         return [sig.symbol for sig in self.triggered_stops]
@@ -118,24 +208,27 @@ def check_absolute_stop(
     threshold: float,
 ) -> Tuple[bool, float]:
     """
-    Check if absolute stop-loss is triggered
-    
-    Args:
-        entry_price: Entry price of position
-        current_price: Current market price
-        threshold: Stop-loss threshold (e.g., -0.05 for -5%)
-    
-    Returns:
-        Tuple of (is_triggered, loss_pct)
-    
-    Examples:
-        >>> triggered, loss = check_absolute_stop(100, 94, -0.05)
-        >>> print(f"Triggered: {triggered}, Loss: {loss:.2%}")
+    Check if absolute stop-loss is triggered.
+
+    Returns ``(False, nan)`` safely when ``entry_price <= 0``, ``current_price < 0``,
+    any input is non-finite, or inputs are non-numeric.
     """
-    loss_pct = (current_price - entry_price) / entry_price
-    
-    is_triggered = loss_pct <= threshold
-    
+    entry = _coerce_real_scalar(entry_price)
+    current = _coerce_real_scalar(current_price)
+    thr = _coerce_real_scalar(threshold)
+
+    if (
+        entry is None
+        or current is None
+        or thr is None
+        or not (0.0 < entry < _INF)
+        or not (0.0 <= current < _INF)
+        or not (-_INF < thr < _INF)
+    ):
+        return False, _NAN
+
+    loss_pct = (current - entry) / entry
+    is_triggered = loss_pct <= thr
     return is_triggered, loss_pct
 
 
@@ -145,25 +238,27 @@ def check_trailing_stop(
     threshold: float,
 ) -> Tuple[bool, float]:
     """
-    Check if trailing stop-loss is triggered
-    
-    Args:
-        peak_price: Peak price since entry
-        current_price: Current market price
-        threshold: Trailing stop threshold (e.g., -0.10 for -10%)
-    
-    Returns:
-        Tuple of (is_triggered, loss_from_peak_pct)
-    
-    Examples:
-        >>> # Peak was 110, current is 98, threshold -10%
-        >>> triggered, loss = check_trailing_stop(110, 98, -0.10)
-        >>> print(f"Loss from peak: {loss:.2%}")
+    Check if trailing stop-loss is triggered.
+
+    Returns ``(False, nan)`` safely when ``peak_price <= 0``, ``current_price < 0``,
+    any input is non-finite, or inputs are non-numeric.
     """
-    loss_from_peak_pct = (current_price - peak_price) / peak_price
-    
-    is_triggered = loss_from_peak_pct <= threshold
-    
+    peak = _coerce_real_scalar(peak_price)
+    current = _coerce_real_scalar(current_price)
+    thr = _coerce_real_scalar(threshold)
+
+    if (
+        peak is None
+        or current is None
+        or thr is None
+        or not (0.0 < peak < _INF)
+        or not (0.0 <= current < _INF)
+        or not (-_INF < thr < _INF)
+    ):
+        return False, _NAN
+
+    loss_from_peak_pct = (current - peak) / peak
+    is_triggered = loss_from_peak_pct <= thr
     return is_triggered, loss_from_peak_pct
 
 
@@ -171,67 +266,67 @@ def check_position_stops(
     symbol: str,
     position: PositionState,
     current_price: float,
-    current_date: pd.Timestamp,
+    current_date: DateLike,
     absolute_threshold: float,
     trailing_threshold: float,
 ) -> Optional[StopLossSignal]:
     """
-    Check both stop-loss rules for a single position
-    
-    Args:
-        symbol: Asset symbol
-        position: Position state
-        current_price: Current price
-        current_date: Current date
-        absolute_threshold: Absolute stop threshold
-        trailing_threshold: Trailing stop threshold
-    
-    Returns:
-        StopLossSignal if triggered, None otherwise
-    
-    Note:
-        If both stops trigger, absolute takes priority
+    Check both stop-loss rules for a single position.
+
+    If both stops trigger, absolute takes priority. Each reference return is
+    computed at most once, and invalid/non-positive reference prices or
+    non-real/bool thresholds are guarded safely.
     """
-    # Check absolute stop
-    abs_triggered, loss_from_entry = check_absolute_stop(
-        position.entry_price,
-        current_price,
-        absolute_threshold
-    )
-    
-    if abs_triggered:
+    price = _coerce_real_scalar(current_price)
+    if price is None or not (0.0 <= price < _INF):
+        return None
+
+    trigger_ts = _normalize_timestamp(current_date)
+
+    raw_entry = position.entry_price
+    entry = raw_entry if type(raw_entry) is float else _coerce_real_scalar(raw_entry)
+    if entry is not None and 0.0 < entry < _INF:
+        loss_from_entry = (price - entry) / entry
+    else:
+        entry = raw_entry
+        loss_from_entry = _NAN
+
+    raw_peak = position.peak_price
+    peak = raw_peak if type(raw_peak) is float else _coerce_real_scalar(raw_peak)
+    if peak is not None and 0.0 < peak < _INF:
+        loss_from_peak = (price - peak) / peak
+    else:
+        peak = raw_peak
+        loss_from_peak = _NAN
+
+    abs_thr = absolute_threshold if type(absolute_threshold) is float else _coerce_real_scalar(absolute_threshold)
+    if abs_thr is not None and (-_INF < abs_thr < _INF) and loss_from_entry <= abs_thr:
         return StopLossSignal(
             symbol=symbol,
             trigger_type="absolute",
-            trigger_date=current_date,
-            entry_price=position.entry_price,
-            current_price=current_price,
-            peak_price=position.peak_price,
+            trigger_date=trigger_ts,
+            entry_price=entry,
+            current_price=price,
+            peak_price=peak,
             loss_from_entry_pct=loss_from_entry,
-            loss_from_peak_pct=(current_price - position.peak_price) / position.peak_price,
-            threshold_breached=absolute_threshold,
+            loss_from_peak_pct=loss_from_peak,
+            threshold_breached=abs_thr,
         )
-    
-    # Check trailing stop
-    trail_triggered, loss_from_peak = check_trailing_stop(
-        position.peak_price,
-        current_price,
-        trailing_threshold
-    )
-    
-    if trail_triggered:
+
+    trail_thr = trailing_threshold if type(trailing_threshold) is float else _coerce_real_scalar(trailing_threshold)
+    if trail_thr is not None and (-_INF < trail_thr < _INF) and loss_from_peak <= trail_thr:
         return StopLossSignal(
             symbol=symbol,
             trigger_type="trailing",
-            trigger_date=current_date,
-            entry_price=position.entry_price,
-            current_price=current_price,
-            peak_price=position.peak_price,
-            loss_from_entry_pct=(current_price - position.entry_price) / position.entry_price,
+            trigger_date=trigger_ts,
+            entry_price=entry,
+            current_price=price,
+            peak_price=peak,
+            loss_from_entry_pct=loss_from_entry,
             loss_from_peak_pct=loss_from_peak,
-            threshold_breached=trailing_threshold,
+            threshold_breached=trail_thr,
         )
-    
+
     return None
 
 
@@ -242,39 +337,46 @@ def check_position_stops(
 def update_position_peaks(
     positions: Dict[str, PositionState],
     current_prices: Dict[str, float],
-    current_date: pd.Timestamp,
+    current_date: DateLike,
 ) -> Dict[str, PositionState]:
     """
-    Update peak prices for all positions
-    
-    Args:
-        positions: Current positions
-        current_prices: Current market prices
-        current_date: Current date
-    
-    Returns:
-        Updated positions dictionary
+    Update peak prices for all positions without mutating input objects.
     """
-    updated_positions = {}
-    
+    as_of_ts = _normalize_timestamp(current_date)
+    updated_positions: Dict[str, PositionState] = {}
+    price_get = current_prices.get
+    pos_cls = PositionState
+    inf = _INF
+    missing = _MISSING
+
     for symbol, position in positions.items():
-        # Create copy
-        updated_position = PositionState(
-            symbol=position.symbol,
-            entry_date=position.entry_date,
-            entry_price=position.entry_price,
-            peak_price=position.peak_price,
-            peak_date=position.peak_date,
-            in_cooldown=position.in_cooldown,
-            cooldown_until=position.cooldown_until,
+        peak = position.peak_price
+        peak_date = position.peak_date
+
+        raw_price = price_get(symbol, missing)
+        if raw_price is not missing:
+            if type(raw_price) is float:
+                price = raw_price
+            elif type(raw_price) is int or (not isinstance(raw_price, bool) and isinstance(raw_price, _REAL_SCALARS)):
+                price = float(raw_price)
+            else:
+                price = _NAN
+            if 0.0 < price < inf:
+                peak_ok = (0.0 < peak < inf) if type(peak) is float else _is_valid_positive_price(peak)
+                if not peak_ok or price > peak:
+                    peak = price
+                    peak_date = as_of_ts
+
+        updated_positions[symbol] = pos_cls(
+            position.symbol,
+            position.entry_date,
+            position.entry_price,
+            peak,
+            peak_date,
+            position.in_cooldown,
+            position.cooldown_until,
         )
-        
-        # Update peak if price available
-        if symbol in current_prices:
-            updated_position.update_peak(current_prices[symbol], current_date)
-        
-        updated_positions[symbol] = updated_position
-    
+
     return updated_positions
 
 
@@ -284,45 +386,41 @@ def update_position_peaks(
 
 def activate_cooldown(
     symbol: str,
-    trigger_date: pd.Timestamp,
-    cooldown_weeks: int,
+    trigger_date: DateLike,
+    cooldown_weeks: Union[int, float],
 ) -> pd.Timestamp:
     """
-    Activate cooldown period for a symbol
-    
-    Args:
-        symbol: Asset symbol
-        trigger_date: Date when stop was triggered
-        cooldown_weeks: Cooldown duration in weeks
-    
-    Returns:
-        Cooldown expiration date
+    Activate cooldown period for a symbol.
     """
-    cooldown_until = trigger_date + timedelta(weeks=cooldown_weeks)
-    return cooldown_until
+    weeks = _validate_cooldown_weeks(cooldown_weeks)
+    trigger_ts = _normalize_timestamp(trigger_date)
+    return trigger_ts + timedelta(weeks=weeks)
 
 
 def is_symbol_in_cooldown(
     symbol: str,
     cooldowns: Dict[str, pd.Timestamp],
-    as_of_date: pd.Timestamp,
+    as_of_date: DateLike,
 ) -> bool:
     """
-    Check if symbol is in cooldown period
-    
-    Args:
-        symbol: Asset symbol
-        cooldowns: Dict of symbol → cooldown_until
-        as_of_date: Current date
-    
-    Returns:
-        True if in cooldown
+    Check if symbol is in cooldown period.
     """
-    if symbol not in cooldowns:
+    cooldown_until = cooldowns.get(symbol)
+    if cooldown_until is None:
         return False
-    
-    cooldown_until = cooldowns[symbol]
-    return as_of_date < cooldown_until
+
+    if type(cooldown_until) is pd.Timestamp:
+        if pd.isna(cooldown_until):
+            return False
+        cd_ts = cooldown_until
+    else:
+        try:
+            cd_ts = _normalize_timestamp(cooldown_until)
+        except ValueError:
+            return False
+
+    as_of_ts = _normalize_timestamp(as_of_date)
+    return _timestamps_less(as_of_ts, cd_ts)
 
 
 # ============================================================================
@@ -331,226 +429,291 @@ def is_symbol_in_cooldown(
 
 class RiskManager:
     """
-    Manages stop-loss rules and position risk
-    
-    Examples:
-        >>> risk_mgr = RiskManager(
-        ...     absolute_threshold=-0.05,
-        ...     trailing_threshold=-0.10,
-        ...     cooldown_weeks=2
-        ... )
-        >>> 
-        >>> # Check stops for current positions
-        >>> result = risk_mgr.check_stops(
-        ...     positions=positions_dict,
-        ...     current_prices=prices_dict,
-        ...     as_of_date=pd.Timestamp("2024-02-01")
-        ... )
-        >>> 
-        >>> if result.has_stops():
-        ...     print(f"Stops triggered: {result.get_stopped_symbols()}")
+    Manages stop-loss rules and position risk.
     """
-    
+
     def __init__(
         self,
         absolute_threshold: float = -0.05,
         trailing_threshold: float = -0.10,
-        cooldown_weeks: int = 2,
+        cooldown_weeks: Union[int, float] = 2,
+        *,
+        absolute_enabled: bool = True,
+        trailing_enabled: bool = True,
     ):
         """
-        Initialize risk manager
-        
-        Args:
-            absolute_threshold: Absolute stop-loss threshold (e.g., -0.05 for -5%)
-            trailing_threshold: Trailing stop threshold (e.g., -0.10 for -10%)
-            cooldown_weeks: Cooldown period in weeks after stop
+        Initialize risk manager.
         """
-        self.absolute_threshold = absolute_threshold
-        self.trailing_threshold = trailing_threshold
-        self.cooldown_weeks = cooldown_weeks
-    
+        self.absolute_threshold = _validate_threshold(absolute_threshold, "absolute_threshold")
+        self.trailing_threshold = _validate_threshold(trailing_threshold, "trailing_threshold")
+        self.cooldown_weeks = _validate_cooldown_weeks(cooldown_weeks)
+        self.absolute_enabled = bool(absolute_enabled)
+        self.trailing_enabled = bool(trailing_enabled)
+
     def check_stops(
         self,
         positions: Dict[str, PositionState],
         current_prices: Dict[str, float],
-        as_of_date: pd.Timestamp,
+        as_of_date: DateLike,
     ) -> RiskCheckResult:
         """
-        Check all positions for stop-loss triggers
-        
-        Args:
-            positions: Current positions
-            current_prices: Current market prices
-            as_of_date: Current date
-        
-        Returns:
-            RiskCheckResult object
+        Check all positions for stop-loss triggers in a single pass.
+
+        - Positions currently in cooldown do not have their peak prices updated
+          and are not re-triggered.
+        - Expired cooldown flags are cleared on the returned PositionState copies.
+        - Non-finite or negative prices are ignored safely without corrupting peaks.
+        - Input PositionState instances are never mutated.
         """
-        triggered_stops = []
-        cooldowns = {}
-        
-        # Update peaks first
-        updated_positions = update_position_peaks(positions, current_prices, as_of_date)
-        
-        # Check each position
-        for symbol, position in updated_positions.items():
-            # Skip if already in cooldown
-            if position.is_in_cooldown(as_of_date):
-                cooldowns[symbol] = position.cooldown_until
-                continue
-            
-            # Get current price
-            if symbol not in current_prices:
-                continue
-            
-            current_price = current_prices[symbol]
-            
-            # Check stops
-            stop_signal = check_position_stops(
-                symbol,
-                position,
-                current_price,
-                as_of_date,
-                self.absolute_threshold,
-                self.trailing_threshold,
-            )
-            
-            if stop_signal is not None:
-                triggered_stops.append(stop_signal)
-                
-                # Activate cooldown
-                cooldown_until = activate_cooldown(
-                    symbol,
-                    as_of_date,
-                    self.cooldown_weeks
+        as_of_ts = _normalize_timestamp(as_of_date)
+        cooldown_delta = timedelta(weeks=self.cooldown_weeks)
+
+        raw_abs = self.absolute_threshold
+        abs_thr = raw_abs if type(raw_abs) is float else _coerce_real_scalar(raw_abs)
+        abs_ok = self.absolute_enabled and abs_thr is not None and (-_INF < abs_thr < _INF)
+
+        raw_trail = self.trailing_threshold
+        trail_thr = raw_trail if type(raw_trail) is float else _coerce_real_scalar(raw_trail)
+        trail_ok = self.trailing_enabled and trail_thr is not None and (-_INF < trail_thr < _INF)
+
+        triggered_stops: List[StopLossSignal] = []
+        updated_positions: Dict[str, PositionState] = {}
+        cooldowns: Dict[str, pd.Timestamp] = {}
+
+        price_get = current_prices.get
+        pos_cls = PositionState
+        stop_cls = StopLossSignal
+        inf = _INF
+        nan = _NAN
+        missing = _MISSING
+
+        for symbol, position in positions.items():
+            entry = position.entry_price
+            peak = position.peak_price
+            peak_date = position.peak_date
+
+            # Inline cooldown check first: skip peak updates and stop checks while active
+            if position.in_cooldown:
+                cd_raw = position.cooldown_until
+                if cd_raw is not None:
+                    if type(cd_raw) is pd.Timestamp and cd_raw == cd_raw:
+                        cd_ts = cd_raw
+                    elif type(cd_raw) is pd.Timestamp and pd.isna(cd_raw):
+                        cd_ts = None
+                    else:
+                        try:
+                            cd_ts = _normalize_timestamp(cd_raw)
+                        except ValueError:
+                            cd_ts = None
+
+                    if cd_ts is not None and _timestamps_less(as_of_ts, cd_ts):
+                        updated_positions[symbol] = pos_cls(
+                            symbol,
+                            position.entry_date,
+                            entry,
+                            peak,
+                            peak_date,
+                            True,
+                            cd_ts,
+                        )
+                        cooldowns[symbol] = cd_ts
+                        continue
+
+            # Single price lookup with fast float path
+            raw_price = price_get(symbol, missing)
+            if raw_price is missing:
+                updated_positions[symbol] = pos_cls(
+                    symbol, position.entry_date, entry, peak, peak_date, False, None
                 )
-                cooldowns[symbol] = cooldown_until
-                
-                # Update position cooldown state
-                updated_positions[symbol].in_cooldown = True
-                updated_positions[symbol].cooldown_until = cooldown_until
-        
+                continue
+
+            if type(raw_price) is float:
+                price = raw_price
+            elif type(raw_price) is int or (not isinstance(raw_price, bool) and isinstance(raw_price, _REAL_SCALARS)):
+                price = float(raw_price)
+            else:
+                updated_positions[symbol] = pos_cls(
+                    symbol, position.entry_date, entry, peak, peak_date, False, None
+                )
+                continue
+
+            if not (0.0 <= price < inf):
+                updated_positions[symbol] = pos_cls(
+                    symbol, position.entry_date, entry, peak, peak_date, False, None
+                )
+                continue
+
+            # Update peak only on strictly positive finite prices
+            if price > 0.0:
+                if type(peak) is float:
+                    if not (0.0 < peak < inf) or price > peak:
+                        peak = price
+                        peak_date = as_of_ts
+                elif not _is_valid_positive_price(peak) or price > peak:
+                    peak = price
+                    peak_date = as_of_ts
+
+            if not (abs_ok or trail_ok):
+                updated_positions[symbol] = pos_cls(
+                    symbol, position.entry_date, entry, peak, peak_date, False, None
+                )
+                continue
+
+            if type(entry) is float:
+                loss_from_entry = (price - entry) / entry if (0.0 < entry < inf) else nan
+            else:
+                entry_val = _coerce_real_scalar(entry)
+                if entry_val is not None and 0.0 < entry_val < inf:
+                    entry = entry_val
+                    loss_from_entry = (price - entry) / entry
+                else:
+                    loss_from_entry = nan
+
+            if type(peak) is float:
+                loss_from_peak = (price - peak) / peak if (0.0 < peak < inf) else nan
+            else:
+                peak_val = _coerce_real_scalar(peak)
+                if peak_val is not None and 0.0 < peak_val < inf:
+                    peak = peak_val
+                    loss_from_peak = (price - peak) / peak
+                else:
+                    loss_from_peak = nan
+
+            if abs_ok and loss_from_entry <= abs_thr:
+                triggered_stops.append(
+                    stop_cls(
+                        symbol,
+                        "absolute",
+                        as_of_ts,
+                        entry,
+                        price,
+                        peak,
+                        loss_from_entry,
+                        loss_from_peak,
+                        abs_thr,
+                    )
+                )
+                if cooldown_delta:
+                    cooldown_until = as_of_ts + cooldown_delta
+                    cooldowns[symbol] = cooldown_until
+                    updated_positions[symbol] = pos_cls(
+                        symbol, position.entry_date, entry, peak, peak_date, True, cooldown_until
+                    )
+                else:
+                    updated_positions[symbol] = pos_cls(
+                        symbol, position.entry_date, entry, peak, peak_date, False, None
+                    )
+            elif trail_ok and loss_from_peak <= trail_thr:
+                triggered_stops.append(
+                    stop_cls(
+                        symbol,
+                        "trailing",
+                        as_of_ts,
+                        entry,
+                        price,
+                        peak,
+                        loss_from_entry,
+                        loss_from_peak,
+                        trail_thr,
+                    )
+                )
+                if cooldown_delta:
+                    cooldown_until = as_of_ts + cooldown_delta
+                    cooldowns[symbol] = cooldown_until
+                    updated_positions[symbol] = pos_cls(
+                        symbol, position.entry_date, entry, peak, peak_date, True, cooldown_until
+                    )
+                else:
+                    updated_positions[symbol] = pos_cls(
+                        symbol, position.entry_date, entry, peak, peak_date, False, None
+                    )
+            else:
+                updated_positions[symbol] = pos_cls(
+                    symbol, position.entry_date, entry, peak, peak_date, False, None
+                )
+
         return RiskCheckResult(
-            as_of_date=as_of_date,
+            as_of_date=as_of_ts,
             triggered_stops=triggered_stops,
             updated_positions=updated_positions,
             cooldowns_active=cooldowns,
         )
-    
+
     def create_position(
         self,
         symbol: str,
-        entry_date: pd.Timestamp,
+        entry_date: DateLike,
         entry_price: float,
     ) -> PositionState:
         """
-        Create a new position state
-        
-        Args:
-            symbol: Asset symbol
-            entry_date: Entry date
-            entry_price: Entry price
-        
-        Returns:
-            PositionState object
+        Create a new position state with validated positive finite entry price.
         """
+        if not _is_valid_positive_price(entry_price):
+            raise ValueError(f"entry_price must be finite and > 0, got {entry_price!r}")
+        ts = _normalize_timestamp(entry_date)
+        price = float(entry_price)
         return PositionState(
             symbol=symbol,
-            entry_date=entry_date,
-            entry_price=entry_price,
-            peak_price=entry_price,  # Initially peak = entry
-            peak_date=entry_date,
+            entry_date=ts,
+            entry_price=price,
+            peak_price=price,
+            peak_date=ts,
         )
-    
+
     @classmethod
     def from_config(cls, config: AdaptiveRotationConfig) -> "RiskManager":
         """
-        Create risk manager from configuration
-        
-        Args:
-            config: Strategy configuration
-        
-        Returns:
-            RiskManager instance
+        Create risk manager from configuration.
         """
-        # Convert cooldown days to weeks (round up)
         cooldown_days = config.cooldown.after_stop_days
-        cooldown_weeks = (cooldown_days + 6) // 7  # Round up to nearest week
-        
+        cooldown_weeks = (cooldown_days + 6) // 7
+
         return cls(
             absolute_threshold=config.stop_loss.absolute.threshold,
             trailing_threshold=config.stop_loss.trailing.threshold,
             cooldown_weeks=cooldown_weeks,
+            absolute_enabled=config.stop_loss.absolute.enabled,
+            trailing_enabled=config.stop_loss.trailing.enabled,
         )
 
 
 if __name__ == "__main__":
     """Quick test of risk management"""
-    
+
     print("Testing Risk Management")
     print("=" * 60)
-    
-    # Create risk manager
+
     risk_mgr = RiskManager(
         absolute_threshold=-0.05,
         trailing_threshold=-0.10,
-        cooldown_weeks=2
+        cooldown_weeks=2,
     )
-    
-    # Create sample positions
+
     test_date = pd.Timestamp("2024-02-01")
-    
     positions = {
         "AAPL": risk_mgr.create_position("AAPL", test_date, 100.0),
         "MSFT": risk_mgr.create_position("MSFT", test_date, 200.0),
     }
-    
-    # Update AAPL peak to 110
     positions["AAPL"].peak_price = 110.0
-    
-    # Test 1: No stops triggered
+
     print("\n[Test 1: Normal prices]")
-    current_prices = {"AAPL": 105.0, "MSFT": 205.0}
-    
-    result = risk_mgr.check_stops(positions, current_prices, test_date)
-    
-    print(f"  Stops triggered: {len(result.triggered_stops)}")
-    assert len(result.triggered_stops) == 0, "Should have no stops"
+    result = risk_mgr.check_stops(positions, {"AAPL": 105.0, "MSFT": 205.0}, test_date)
+    assert len(result.triggered_stops) == 0
     print("  ✓ PASS")
-    
-    # Test 2: Absolute stop triggered
+
     print("\n[Test 2: Absolute stop]")
-    current_prices = {"AAPL": 94.0, "MSFT": 205.0}  # AAPL down 6%
-    
-    result = risk_mgr.check_stops(positions, current_prices, test_date)
-    
-    print(f"  Stops triggered: {len(result.triggered_stops)}")
-    if len(result.triggered_stops) > 0:
-        for stop in result.triggered_stops:
-            print(f"    {stop}")
-    
-    assert len(result.triggered_stops) == 1, "Should have 1 stop"
+    result = risk_mgr.check_stops(positions, {"AAPL": 94.0, "MSFT": 205.0}, test_date)
+    assert len(result.triggered_stops) == 1
     assert result.triggered_stops[0].trigger_type == "absolute"
     print("  ✓ PASS")
-    
-    # Test 3: Trailing stop triggered
+
     print("\n[Test 3: Trailing stop]")
-    # Reset positions, AAPL had peak at 110, now at 98 (-10.9% from peak)
     positions["AAPL"] = risk_mgr.create_position("AAPL", test_date, 100.0)
     positions["AAPL"].peak_price = 110.0
-    
-    current_prices = {"AAPL": 98.0, "MSFT": 205.0}
-    
-    result = risk_mgr.check_stops(positions, current_prices, test_date)
-    
-    print(f"  Stops triggered: {len(result.triggered_stops)}")
-    if len(result.triggered_stops) > 0:
-        for stop in result.triggered_stops:
-            print(f"    {stop}")
-    
-    assert len(result.triggered_stops) == 1, "Should have 1 stop"
+    result = risk_mgr.check_stops(positions, {"AAPL": 98.0, "MSFT": 205.0}, test_date)
+    assert len(result.triggered_stops) == 1
     assert result.triggered_stops[0].trigger_type == "trailing"
     print("  ✓ PASS")
-    
-    print(f"\n{'='*60}")
+
+    print(f"\n{'=' * 60}")
     print("[PASS] Risk management test complete!")
