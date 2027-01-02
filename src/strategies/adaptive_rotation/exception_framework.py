@@ -117,24 +117,45 @@ def check_strong_signal_rule(
         Tuple of (qualified, asset_return, benchmark_return, reason)
     """
     # Check Z-score threshold
+    if latest_zscore is None or not np.isfinite(latest_zscore):
+        return False, None, None, "Invalid Z-score (NaN or non-finite)"
     if latest_zscore < z_threshold:
         return False, None, None, f"Z-score {latest_zscore:.2f} < {z_threshold}"
-    
-    # Check if sufficient data
-    if len(asset_prices) < return_lookback_weeks or len(benchmark_prices) < return_lookback_weeks:
+
+    # Align asset and benchmark prices on common chronological dates
+    if return_lookback_weeks < 1 or asset_prices is None or benchmark_prices is None:
         return False, None, None, "Insufficient price data"
-    
-    # Calculate returns
+
+    asset_sorted = asset_prices[~asset_prices.index.duplicated(keep="last")].sort_index()
+    bench_sorted = benchmark_prices[~benchmark_prices.index.duplicated(keep="last")].sort_index()
+    common_dates = asset_sorted.index.intersection(bench_sorted.index).sort_values()
+    if len(common_dates) < return_lookback_weeks:
+        return False, None, None, "Insufficient overlapping price data"
+
+    window_dates = common_dates[-return_lookback_weeks:]
+    asset_win = asset_sorted.loc[window_dates]
+    bench_win = bench_sorted.loc[window_dates]
+
+    # Calculate returns over the exact same aligned date span
     try:
-        asset_current = asset_prices.iloc[-1]
-        asset_past = asset_prices.iloc[-return_lookback_weeks]
-        asset_return = (asset_current - asset_past) / asset_past
-        
-        benchmark_current = benchmark_prices.iloc[-1]
-        benchmark_past = benchmark_prices.iloc[-return_lookback_weeks]
-        benchmark_return = (benchmark_current - benchmark_past) / benchmark_past
-    except (IndexError, ZeroDivisionError) as e:
+        asset_current = float(asset_win.iloc[-1])
+        asset_past = float(asset_win.iloc[-return_lookback_weeks])
+        benchmark_current = float(bench_win.iloc[-1])
+        benchmark_past = float(bench_win.iloc[-return_lookback_weeks])
+    except (IndexError, TypeError, ValueError) as e:
         return False, None, None, f"Return calculation error: {e}"
+
+    if not all(np.isfinite(v) for v in (asset_current, asset_past, benchmark_current, benchmark_past)):
+        return False, None, None, "Missing or non-finite price data"
+
+    if asset_past <= 0 or benchmark_past <= 0:
+        return False, None, None, "Non-positive past price"
+
+    asset_return = (asset_current - asset_past) / asset_past
+    benchmark_return = (benchmark_current - benchmark_past) / benchmark_past
+
+    if not (np.isfinite(asset_return) and np.isfinite(benchmark_return)):
+        return False, None, None, "Non-finite return value"
     
     # Check positive return requirement
     if require_positive_return and asset_return <= 0:
@@ -266,7 +287,8 @@ def check_asset_exception(
         ... )
         >>> print(f"Qualifies: {candidate.qualifies}")
     """
-    # Filter to as_of_date if provided
+    # Filter to as_of_date if provided and ensure chronological ordering
+    zscores = zscores.sort_index()
     if as_of_date is not None:
         zscores = zscores[zscores.index <= as_of_date]
         if asset_prices is not None:
