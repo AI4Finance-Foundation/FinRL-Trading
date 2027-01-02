@@ -8,30 +8,279 @@ Supports multiple financial data sources:
 Provides unified data format for all sources.
 """
 
-import os
-import logging
+import bisect
+import csv
+from datetime import date as _date, datetime
 import json
-from typing import List, Optional, Dict, Any, Protocol, Tuple
-from datetime import datetime
-from abc import ABC
-import pandas as pd
+import logging
+import math
+import os
 from pathlib import Path
-import yfinance as yf
+import sys
+from typing import Any, Dict, List, Optional, Protocol, Tuple
+from abc import ABC
+import concurrent.futures
+
+import numpy as np
+import pandas as pd
 import pandas_market_calendars as mcal
 import requests
-import numpy as np
-import concurrent.futures
 from tqdm import tqdm
-import pandas_market_calendars as mcal
 
-import sys
 project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '../..'))
-print(f"project_root: {project_root}")
-sys.path.insert(0, project_root)
-sys.path.insert(0, os.path.join(project_root, 'src'))
+if project_root not in sys.path:
+    sys.path.insert(0, project_root)
+_src_root = os.path.join(project_root, 'src')
+if _src_root not in sys.path:
+    sys.path.insert(0, _src_root)
 
 # Configure logging
 logger = logging.getLogger(__name__)
+
+_EPOCH_ORDINAL = _date(1970, 1, 1).toordinal()
+_REAL_SCALARS = (int, float, np.floating, np.integer)
+_QUARTER_END_MAP = {
+    'Q1': (3, 31),
+    'Q2': (6, 30),
+    'Q3': (9, 30),
+    'Q4': (12, 31),
+    'FY': (12, 31),
+}
+_RATIO_FIELD_MAP = {
+    # Profitability
+    'grossProfitMargin': 'gross_margin',
+    'operatingProfitMargin': 'operating_margin',
+    'ebitdaMargin': 'ebitda_margin',
+    'pretaxProfitMargin': 'pretax_margin',
+    'effectiveTaxRate': 'effective_tax_rate',
+    'ebtPerEbit': 'ebt_per_ebit',
+    # Efficiency
+    'assetTurnover': 'asset_turnover',
+    'fixedAssetTurnover': 'fixed_asset_turnover',
+    'inventoryTurnover': 'inventory_turnover',
+    'payablesTurnover': 'payables_turnover',
+    'workingCapitalTurnoverRatio': 'wc_turnover',
+    # Leverage
+    'debtToAssetsRatio': 'debt_to_assets',
+    'debtToCapitalRatio': 'debt_to_capital',
+    'longTermDebtToCapitalRatio': 'lt_debt_to_capital',
+    'interestCoverageRatio': 'interest_coverage',
+    'debtServiceCoverageRatio': 'debt_service_coverage',
+    'debtToMarketCap': 'debt_to_mktcap',
+    # Cash Flow
+    'freeCashFlowPerShare': 'fcf_per_share',
+    'operatingCashFlowPerShare': 'ocf_per_share',
+    'cashPerShare': 'cash_per_share',
+    'capexPerShare': 'capex_per_share',
+    'freeCashFlowOperatingCashFlowRatio': 'fcf_to_ocf',
+    'operatingCashFlowRatio': 'ocf_ratio',
+    'operatingCashFlowSalesRatio': 'ocf_to_sales',
+    'operatingCashFlowCoverageRatio': 'ocf_coverage',
+    'shortTermOperatingCashFlowCoverageRatio': 'st_ocf_coverage',
+    'capitalExpenditureCoverageRatio': 'capex_coverage',
+    # Per-Share
+    'revenuePerShare': 'revenue_per_share',
+    'tangibleBookValuePerShare': 'tangible_bvps',
+    'interestDebtPerShare': 'interest_debt_per_share',
+    # Valuation
+    'priceToEarningsGrowthRatio': 'peg',
+    'priceToFreeCashFlowRatio': 'price_to_fcf',
+    'priceToOperatingCashFlowRatio': 'price_to_ocf',
+    'enterpriseValueMultiple': 'ev_multiple',
+    # Dividend
+    'dividendPayoutRatio': 'dividend_payout',
+    'dividendYield': 'dividend_yield',
+    'dividendPaidAndCapexCoverageRatio': 'div_capex_coverage',
+    # Solvency
+    'solvencyRatio': 'solvency_ratio',
+}
+
+
+def _coerce_finite_float(val: Any, default: float = math.nan) -> float:
+    """Coerce a non-bool scalar (or numeric string) to a finite float, else return ``default``."""
+    t = type(val)
+    if t is float:
+        return val if math.isfinite(val) else default
+    if t is int:
+        try:
+            f = float(val)
+        except OverflowError:
+            return default
+        return f if math.isfinite(f) else default
+    if t is str:
+        try:
+            f = float(val)
+            return f if math.isfinite(f) else default
+        except (ValueError, OverflowError):
+            return default
+    if val is None or isinstance(val, bool) or not isinstance(val, _REAL_SCALARS):
+        return default
+    try:
+        f = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return f if math.isfinite(f) else default
+
+
+def _parse_date_to_epoch_day(raw: Any) -> Optional[int]:
+    """Fast parser from ISO date/timestamp string or date-like object to Unix epoch day."""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return None
+        if len(s) == 10 and s[4] == '-' and s[7] == '-':
+            try:
+                return _date.fromisoformat(s).toordinal() - _EPOCH_ORDINAL
+            except ValueError:
+                pass
+        elif len(s) >= 10 and s[4] == '-' and s[7] == '-' and s[10] in (' ', 'T') and ('+' not in s[10:] and 'Z' not in s[10:] and '-' not in s[10:]):
+            try:
+                return _date.fromisoformat(s[:10]).toordinal() - _EPOCH_ORDINAL
+            except ValueError:
+                pass
+    try:
+        ts = pd.Timestamp(raw)
+    except Exception:
+        try:
+            ts = pd.to_datetime(raw, errors='coerce', utc=True)
+        except Exception:
+            return None
+    if pd.isna(ts):
+        return None
+    if getattr(ts, 'tzinfo', None) is not None:
+        ts = ts.tz_convert('UTC').tz_localize(None)
+    try:
+        return ts.date().toordinal() - _EPOCH_ORDINAL
+    except Exception:
+        return None
+
+
+def _first_present(mapping: Dict[str, Any], *keys: str) -> Any:
+    """Return the first value in ``mapping`` for ``keys`` that is not ``None``."""
+    for k in keys:
+        v = mapping.get(k)
+        if v is not None:
+            return v
+    return None
+
+
+def _quarter_end_day(item: Dict[str, Any]) -> Optional[int]:
+    """Extract calendar quarter-end Unix epoch day from an FMP statement/ratio record."""
+    year = item.get('calendarYear')
+    period_raw = item.get('period')
+    if year is not None and period_raw is not None:
+        md = _QUARTER_END_MAP.get(str(period_raw).upper())
+        if md is not None:
+            try:
+                return _date(int(year), md[0], md[1]).toordinal() - _EPOCH_ORDINAL
+            except (TypeError, ValueError):
+                pass
+    raw_d = item.get('date')
+    if raw_d:
+        d = pd.to_datetime(raw_d, errors='coerce')
+        if pd.notna(d):
+            if getattr(d, 'tzinfo', None) is not None:
+                d = d.tz_convert('UTC').tz_localize(None)
+            q = ((int(d.month) - 1) // 3) + 1
+            end_month = q * 3
+            end_day = 31 if end_month in (3, 12) else 30
+            return _date(int(d.year), end_month, end_day).toordinal() - _EPOCH_ORDINAL
+    return None
+
+
+def _index_prices_by_ticker(
+    prices: pd.DataFrame,
+) -> Dict[str, Tuple[List[int], np.ndarray, np.ndarray]]:
+    """
+    Build a per-ticker sorted epoch-day price index once in O(N log N) so every
+    quarter/aligned price lookup runs in O(log D) via ``bisect_left`` with zero
+    per-quarter DataFrame allocations.
+    """
+    if prices is None or prices.empty or 'tic' not in prices.columns or 'datadate' not in prices.columns:
+        return {}
+
+    if pd.api.types.is_datetime64_any_dtype(prices['datadate'].dtype):
+        dt_col = prices['datadate']
+    else:
+        try:
+            dt_col = pd.to_datetime(prices['datadate'], errors='coerce')
+        except ValueError:
+            dt_col = pd.to_datetime(prices['datadate'], errors='coerce', utc=True)
+        if not pd.api.types.is_datetime64_any_dtype(dt_col.dtype):
+            dt_col = pd.to_datetime(prices['datadate'], errors='coerce', utc=True)
+    if getattr(dt_col.dt, 'tz', None) is not None:
+        dt_col = dt_col.dt.tz_convert('UTC').dt.tz_localize(None)
+    dt_d64 = dt_col.to_numpy(dtype='datetime64[D]', copy=False)
+    nat_mask = np.isnat(dt_d64)
+    tic_na = prices['tic'].isna().to_numpy(copy=False)
+    valid_mask = (~nat_mask) & (~tic_na)
+    if not valid_mask.any():
+        return {}
+
+    if not valid_mask.all():
+        tics_arr = prices['tic'].to_numpy(copy=False)[valid_mask]
+        dt_days = dt_d64[valid_mask].astype(np.int64, copy=True)
+        prccd_all = (
+            prices['prccd'].to_numpy(dtype=np.float64, na_value=np.nan, copy=False)[valid_mask]
+            if 'prccd' in prices.columns
+            else np.full(tics_arr.size, np.nan, dtype=np.float64)
+        )
+        adj_all = (
+            prices['adj_close'].to_numpy(dtype=np.float64, na_value=np.nan, copy=False)[valid_mask]
+            if 'adj_close' in prices.columns
+            else np.full(tics_arr.size, np.nan, dtype=np.float64)
+        )
+    else:
+        tics_arr = prices['tic'].to_numpy(copy=False)
+        dt_days = dt_d64.astype(np.int64, copy=True)
+        prccd_all = (
+            prices['prccd'].to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+            if 'prccd' in prices.columns
+            else np.full(tics_arr.size, np.nan, dtype=np.float64)
+        )
+        adj_all = (
+            prices['adj_close'].to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+            if 'adj_close' in prices.columns
+            else np.full(tics_arr.size, np.nan, dtype=np.float64)
+        )
+
+    codes, uniques = pd.factorize(tics_arr, sort=False)
+    if len(uniques) == 0:
+        return {}
+
+    if len(uniques) > 1 and not bool(np.all(codes[:-1] <= codes[1:])):
+        order = np.argsort(codes, kind='mergesort')
+        codes = codes[order]
+        dt_days = dt_days[order]
+        prccd_all = prccd_all[order]
+        adj_all = adj_all[order]
+
+    changes = np.flatnonzero(codes[1:] != codes[:-1]) + 1 if len(uniques) > 1 else np.empty(0, dtype=np.int64)
+    starts = np.empty(len(uniques), dtype=np.int64)
+    ends = np.empty(len(uniques), dtype=np.int64)
+    starts[0] = 0
+    starts[1:] = changes
+    ends[:-1] = changes
+    ends[-1] = codes.size
+
+    price_index: Dict[str, Tuple[List[int], np.ndarray, np.ndarray]] = {}
+    for g_idx, tic in enumerate(uniques.tolist()):
+        s = int(starts[g_idx])
+        e = int(ends[g_idx])
+        d_slice = dt_days[s:e]
+        if d_slice.size > 1 and not bool(np.all(d_slice[:-1] <= d_slice[1:])):
+            ord_d = np.argsort(d_slice, kind='mergesort')
+            d_slice = d_slice[ord_d]
+            p_slice = prccd_all[s:e][ord_d]
+            a_slice = adj_all[s:e][ord_d]
+        else:
+            p_slice = prccd_all[s:e]
+            a_slice = adj_all[s:e]
+        price_index[tic] = (d_slice.tolist(), p_slice, a_slice)
+
+    return price_index
 
 
 class DataSource(Protocol):
@@ -96,9 +345,12 @@ class BaseDataFetcher(ABC):
                 elif col == 'ajexdi':
                     df['ajexdi'] = df.get('adj_factor', 1.0)
 
-        # Add adjusted price
+        # Add adjusted price safely (guard zero / non-positive adjustment factor)
         if 'adj_close' not in df.columns and 'prccd' in df.columns and 'ajexdi' in df.columns:
-            df['adj_close'] = df['prccd'] / df['ajexdi']
+            prccd_v = pd.to_numeric(df['prccd'], errors='coerce')
+            ajexdi_v = pd.to_numeric(df['ajexdi'], errors='coerce')
+            valid_adj = np.isfinite(ajexdi_v) & (ajexdi_v > 0.0) & np.isfinite(prccd_v)
+            df['adj_close'] = np.where(valid_adj, prccd_v / np.where(valid_adj, ajexdi_v, 1.0), np.nan)
 
         return df[required_columns + ['adj_close']]
 
@@ -136,6 +388,15 @@ class BaseDataFetcher(ABC):
                     df['cshtrd'] = df.get('Volume', df.get('volume', 1000000))
                 elif col == 'adj_close':
                     df['adj_close'] = df.get('Adj Close', df.get('adj_close', df['prccd']))
+
+        if not pd.api.types.is_datetime64_any_dtype(df['datadate'].dtype):
+            try:
+                dt_col = pd.to_datetime(df['datadate'], errors='coerce')
+            except ValueError:
+                dt_col = pd.to_datetime(df['datadate'], errors='coerce', utc=True)
+            if not pd.api.types.is_datetime64_any_dtype(dt_col.dtype):
+                dt_col = pd.to_datetime(df['datadate'], errors='coerce', utc=True)
+            df['datadate'] = dt_col
 
         # Add gvkey column if missing
         if 'gvkey' not in df.columns:
@@ -242,13 +503,13 @@ class FMPFetcher(BaseDataFetcher, DataSource):
                 'profile': 'profile'
             }[endpoint]
 
-            # 1) Local-first: if offline or data is fresh, use local store
+            # 1) Local-first: return cached payload directly when present or fresh negative cache
             if start_date and end_date:
                 try:
                     stored = self.data_store.get_raw_payload(ticker, payload_key, start_date, end_date, source='FMP')
                     if stored:
                         return stored
-                    if not self.offline_mode:
+                    if not self.offline_mode and stored is not None:
                         latest_str = self.data_store.get_raw_payload_latest_date(ticker, payload_key, source='FMP')
                         if latest_str:
                             latest_dt = pd.to_datetime(latest_str)
@@ -256,9 +517,7 @@ class FMPFetcher(BaseDataFetcher, DataSource):
                             req_end_dt = pd.to_datetime(end_date)
                             threshold_dt = min(today - pd.DateOffset(months=3), req_end_dt - pd.DateOffset(months=3))
                             if latest_dt >= threshold_dt:
-                                stored2 = self.data_store.get_raw_payload(ticker, payload_key, start_date, end_date, source='FMP')
-                                if stored2 is not None:
-                                    return stored2
+                                return stored
                 except Exception:
                     pass
 
@@ -279,7 +538,7 @@ class FMPFetcher(BaseDataFetcher, DataSource):
                 url += f"&to={end_date}"
 
         try:
-            response = requests.get(url)
+            response = requests.get(url, timeout=30)
             response.raise_for_status()
             data = response.json()
             # Save raw payload for fundamentals endpoints
@@ -318,7 +577,7 @@ class FMPFetcher(BaseDataFetcher, DataSource):
                 raise ValueError("FMP API key not found")
 
             url = f"{self.base_url}/sp500-constituent?apikey={self.api_key}"
-            response = requests.get(url)
+            response = requests.get(url, timeout=30)
             response.raise_for_status()
 
             data = response.json()
@@ -361,9 +620,13 @@ class FMPFetcher(BaseDataFetcher, DataSource):
             if isinstance(parsed, dict):
                 sentiment = str(parsed.get('sentiment') or parsed.get('label') or '').lower()
                 if sentiment in {'positive', 'neutral', 'negative'}:
-                    confidence = parsed.get('confidence') or parsed.get('score')
+                    confidence = parsed.get('confidence')
+                    if confidence is None:
+                        confidence = parsed.get('score')
                     try:
-                        confidence_val = float(confidence) if confidence is not None else None
+                        confidence_val = float(confidence) if confidence is not None and not isinstance(confidence, bool) else None
+                        if confidence_val is not None and not math.isfinite(confidence_val):
+                            confidence_val = None
                     except (TypeError, ValueError):
                         confidence_val = None
                     return {'sentiment': sentiment, 'confidence': confidence_val}
@@ -558,446 +821,337 @@ class FMPFetcher(BaseDataFetcher, DataSource):
 
     def get_fundamental_data(self, tickers: pd.DataFrame, start_date: str, end_date: str, align_quarter_dates: bool = False) -> pd.DataFrame:
         """Get fundamental data from FMP with extended fields and forward y_return and incremental updates.
-        Adds one next quarter to compute the last forward return, then drops that extra row, and drops rows with missing y_return.
         If align_quarter_dates is True, align each quarter to Mar/Jun/Sep/Dec 1st and compute prices and y_return based on these aligned dates."""
+        if tickers is None or len(tickers) == 0:
+            return pd.DataFrame()
 
-        # # Step 1: Check database for existing data
-        # existing_data = self.data_store.get_fundamental_data(tickers, start_date, end_date)
-        # logger.info(f"Found {len(existing_data)} existing fundamental records in database")
+        if isinstance(tickers, pd.DataFrame):
+            if 'tickers' not in tickers.columns:
+                return pd.DataFrame()
+            tickers_to_fetch = tickers['tickers'].astype(str).tolist()
+        else:
+            tickers_to_fetch = [str(t) for t in tickers]
+        if not tickers_to_fetch:
+            return pd.DataFrame()
 
-        # Step 2: Decide tickers to handle (local-first inside _fetch_fmp_data avoids extra API calls)
-        tickers_to_fetch = list(tickers['tickers'])
+        if isinstance(tickers, pd.DataFrame) and 'sectors' in tickers.columns:
+            sector_map = dict(zip(tickers['tickers'].astype(str), tickers['sectors']))
+        else:
+            sector_map = {}
 
-        # Step 3: Fetch missing data from API
-        all_records: List[Dict[str, Any]] = []
-        if tickers_to_fetch:
-            start_dt = pd.to_datetime(start_date)
-            end_dt = pd.to_datetime(end_date)
-            # extend both ends to ensure previous/next quarter prices available
-            extended_start_dt = (start_dt - pd.DateOffset(months=4))
-            # Ensure extended_end_dt does not exceed today
-            today = pd.Timestamp.today().normalize()
-            candidate_end_dt = (end_dt + pd.DateOffset(months=3))
-            extended_end_dt = min(candidate_end_dt, today)
-            extended_start_date = extended_start_dt.strftime('%Y-%m-%d')
-            extended_end_date = extended_end_dt.strftime('%Y-%m-%d')
-            
-            def align_to_mjsd_first(d: pd.Timestamp) -> pd.Timestamp:
-                # Map quarter end month to the 1st day of the following 2 months later: target months 3,6,9,12 => day 1
-                # We approximate by finding the quarter index and composing a date with month in {3,6,9,12} and day=1
-                month = int(d.month)
-                year = int(d.year)
-                # Determine quarter start month
-                # Q1->3, Q2->6, Q3->9, Q4->12
-                if month in (12, 1, 2):
-                    if month == 12:
-                        year = year + 1
-                    return pd.Timestamp(year=year, month=3, day=1)
-                if month in (3, 4, 5):
-                    return pd.Timestamp(year=year, month=6, day=1)
-                if month in (6, 7, 8):
-                    return pd.Timestamp(year=year, month=9, day=1)
-                # 9,10,11
-                return pd.Timestamp(year=year, month=12, day=1)
+        start_dt = pd.to_datetime(start_date)
+        end_dt = pd.to_datetime(end_date)
+        if pd.isna(start_dt) or pd.isna(end_dt):
+            return pd.DataFrame()
+        start_day = start_dt.toordinal() - _EPOCH_ORDINAL
+        end_day = end_dt.toordinal() - _EPOCH_ORDINAL
+
+        # Extend both ends to ensure previous/next quarter prices are available
+        extended_start_dt = start_dt - pd.DateOffset(months=4)
+        today = pd.Timestamp.today().normalize()
+        extended_end_dt = min(end_dt + pd.DateOffset(months=3), today)
+        extended_start_date = extended_start_dt.strftime('%Y-%m-%d')
+        extended_end_date = extended_end_dt.strftime('%Y-%m-%d')
 
         prices = self.get_price_data(tickers, extended_start_date, extended_end_date)
+        price_index = _index_prices_by_ticker(prices)
 
-        for ticker in tickers_to_fetch if tickers_to_fetch else []:
+        bisect_left = bisect.bisect_left
+        bisect_right = bisect.bisect_right
+        epoch_ord = _EPOCH_ORDINAL
+        fromordinal = _date.fromordinal
+        q_end_day = _quarter_end_day
+        ratio_field_items = tuple(_RATIO_FIELD_MAP.items())
+        first_present = _first_present
+        to_float = _coerce_finite_float
+        isfinite = math.isfinite
+        nan = math.nan
+
+        all_records: List[Dict[str, Any]] = []
+        for ticker in tickers_to_fetch:
             try:
-                # Local-first: helper will use DB in offline mode
                 income_data = self._fetch_fmp_data(ticker, 'income-statement', 'quarter', start_date, end_date)
                 balance_data = self._fetch_fmp_data(ticker, 'balance-sheet-statement', 'quarter', start_date, end_date)
                 cashflow_data = self._fetch_fmp_data(ticker, 'cash-flow-statement', 'quarter', start_date, end_date)
-
-                # ratios
-                # Ratios via helper
                 ratios_data = self._fetch_fmp_data(ticker, 'ratios', 'quarter', start_date, end_date) or []
 
-                # profile for sector
-                # Profile via helper
-                gsector = None
-                try:
-                    gsector = tickers[tickers['tickers'] == ticker]['sectors'].values[0]
-                    # prof_json = self._fetch_fmp_data(ticker, 'profile', 'na', start_date, end_date)
-                    # if isinstance(prof_json, list) and prof_json:
-                    #     gsector = prof_json[0].get('sector')
-                except Exception as e:
-                    logger.warning(f"Failed to fetch profile for {ticker}: {e}")
+                gsector = sector_map.get(ticker)
+                ticker_px = price_index.get(ticker)
+                if ticker_px is not None:
+                    px_days, px_prccd, px_adj = ticker_px
+                    n_px = len(px_days)
+                else:
+                    px_days = None
+                    n_px = 0
 
-                # price data for quarter adj_close (need next quarter too)
-                
-                prices_t = prices[prices['tic'] == ticker].copy() if not prices.empty else pd.DataFrame()
-                if not prices_t.empty and 'datadate' in prices_t.columns:
-                    prices_t['datadate'] = pd.to_datetime(prices_t['datadate'], errors='coerce')
-                    prices_t = prices_t.dropna(subset=['datadate']).sort_values('datadate', ascending=True)
-
-                # Index data by date for quick lookup
-                def index_by_date(items: List[Dict[str, Any]]) -> Dict[pd.Timestamp, Dict[str, Any]]:
-                    out = {}
-                    for it in items or []:
-                        key_ts = None
-                        try:
-                            year = it.get('calendarYear')
-                            period_raw = it.get('period')
-                            period = str(period_raw).upper() if period_raw is not None else None
-                            if year is not None and period:
-                                # 统一使用 calendarYear + period(Q1/Q2/Q3/Q4) 的季度末日期作为键
-                                q_map = {
-                                    'Q1': (3, 31), 
-                                    'Q2': (6, 30), 
-                                    'Q3': (9, 30), 
-                                    'Q4': (12, 31),
-                                    'FY': (12, 31),  # 若出现 FY，按 Q4 处理
-                                }
-                                md = q_map.get(period)
-                                if md:
-                                    key_ts = pd.Timestamp(int(year), md[0], md[1])
-                            # 若缺失 calendarYear/period，则回退到原始 date，再映射到所在公历季度末
-                            if key_ts is None and 'date' in it and it.get('date'):
-                                d = pd.to_datetime(it['date'], errors='coerce')
-                                if pd.notna(d):
-                                    q = ((int(d.month) - 1) // 3) + 1
-                                    end_month = q * 3
-                                    end_day = 31 if end_month in (3, 12) else 30
-                                    key_ts = pd.Timestamp(int(d.year), end_month, end_day)
-                        except Exception:
-                            key_ts = None
-                        if key_ts is not None:
-                            out[key_ts] = it
+                def _index_by_day(items: List[Dict[str, Any]]) -> Dict[int, Dict[str, Any]]:
+                    out: Dict[int, Dict[str, Any]] = {}
+                    for it in items or ():
+                        day_i = q_end_day(it)
+                        if day_i is not None:
+                            out[day_i] = it
                     return out
 
-                income_by_date = index_by_date(income_data)
-                balance_by_date = index_by_date(balance_data)
-                cashflow_by_date = index_by_date(cashflow_data)
-                ratios_by_date = index_by_date(ratios_data)
+                income_by_day = _index_by_day(income_data)
+                balance_by_day = _index_by_day(balance_data)
+                cashflow_by_day = _index_by_day(cashflow_data)
+                ratios_by_day = _index_by_day(ratios_data)
 
-                # in-range quarter dates
-                # TODO: ratios and cashflow dates are different in NVDA, need to adapt to this case
-                all_quarter_dates = sorted(set(income_by_date.keys()) | set(balance_by_date.keys()) | set(cashflow_by_date.keys()))
-                inrange_quarters = [d for d in all_quarter_dates if start_dt <= d <= end_dt]
+                all_q_days = sorted(
+                    set(income_by_day.keys()) | set(balance_by_day.keys()) | set(cashflow_by_day.keys())
+                )
+                inrange_days = [d for d in all_q_days if start_day <= d <= end_day]
+                if not inrange_days:
+                    continue
 
-                # If aligning, create a mapping from original qd -> aligned date (仅用于计算 y_return 的价格)
-                if align_quarter_dates:
-                    aligned_dates = {qd: align_to_mjsd_first(qd) for qd in inrange_quarters}
-                else:
-                    aligned_dates = {qd: qd for qd in inrange_quarters}
+                for q_day in inrange_days:
+                    qd_d = fromordinal(epoch_ord + q_day)
+                    if align_quarter_dates:
+                        m = qd_d.month
+                        y = qd_d.year
+                        if m <= 2:
+                            aln_d = _date(y, 3, 1)
+                        elif m <= 5:
+                            aln_d = _date(y, 6, 1)
+                        elif m <= 8:
+                            aln_d = _date(y, 9, 1)
+                        elif m <= 11:
+                            aln_d = _date(y, 12, 1)
+                        else:
+                            aln_d = _date(y + 1, 3, 1)
+                        aln_day = aln_d.toordinal() - epoch_ord
+                        date_str = f"{aln_d.year:04d}-{aln_d.month:02d}-{aln_d.day:02d}"
+                    else:
+                        aln_day = q_day
+                        date_str = f"{qd_d.year:04d}-{qd_d.month:02d}-{qd_d.day:02d}"
 
-                for qd, aligned_date in aligned_dates.items():
-                    # if aligned_date > today: 
-                    #     continue
-                    income_q = income_by_date.get(qd, {})
-                    balance_q = balance_by_date.get(qd, {})
-                    cash_q = cashflow_by_date.get(qd, {})
-                    ratio_q = ratios_by_date.get(qd, {})
+                    income_q = income_by_day.get(q_day, {})
+                    balance_q = balance_by_day.get(q_day, {})
+                    cash_q = cashflow_by_day.get(q_day, {})
+                    ratio_q = ratios_by_day.get(q_day, {})
 
-                    # shares outstanding
-                    shares_out = balance_q.get('commonStockSharesOutstanding') or income_q.get('weightedAverageShsOutDil') or income_q.get('weightedAverageShsOut')
-                    try:
-                        shares_out = float(shares_out) if shares_out is not None else None
-                    except Exception:
-                        shares_out = None
+                    shares_out = nan
+                    for shares_cand in (
+                        balance_q.get('commonStockSharesOutstanding'),
+                        income_q.get('weightedAverageShsOutDil'),
+                        income_q.get('weightedAverageShsOut'),
+                    ):
+                        shares_f = to_float(shares_cand, nan)
+                        if math.isfinite(shares_f) and shares_f > 0.0:
+                            shares_out = shares_f
+                            break
 
-                    # equity and income
-                    equity = balance_q.get('totalStockholdersEquity', balance_q.get('totalStockholdersEquity', 0)) or 0
-                    try:
-                        equity = float(equity)
-                    except Exception:
-                        equity = 0.0
+                    equity = to_float(first_present(balance_q, 'totalStockholdersEquity'), 0.0)
 
-                    # net_income_ratio: prefer ratio endpoint's netProfitMargin
-                    net_income_ratio = ratio_q.get('netProfitMargin')
-                    if net_income_ratio is None:
-                        net_income_ratio = income_q.get('netIncomeRatio')
-                    try:
-                        net_income_ratio = float(net_income_ratio) if net_income_ratio is not None else np.nan
-                    except (TypeError, ValueError):
-                        net_income_ratio = np.nan
+                    net_income_ratio_raw = first_present(ratio_q, 'netProfitMargin')
+                    if net_income_ratio_raw is None:
+                        net_income_ratio_raw = first_present(income_q, 'netIncomeRatio')
+                    net_income_ratio = to_float(net_income_ratio_raw, nan)
 
-                    revenue = income_q.get('revenue', income_q.get('sales', 0))
-                    try:
-                        revenue = float(revenue)
-                    except Exception:
-                        revenue = 0.0
+                    net_income = to_float(first_present(income_q, 'netIncome'), nan)
 
-                    # 价格：区分原始季度日与对齐日
-                    prccd_orig = np.nan
-                    adj_close_orig = np.nan
-                    prccd_aligned = np.nan
-                    adj_close_aligned = np.nan
-                    if not prices_t.empty and 'datadate' in prices_t.columns:
-                        # 原始季度日价格：优先取季度日(含)之后最近交易日，若无则回退到之前最近交易日
-                        price_row_orig = prices_t[prices_t['datadate'] >= qd].head(1)
-                        if price_row_orig.empty:
-                            price_row_orig = prices_t[prices_t['datadate'] < qd].tail(1)
-                        if not price_row_orig.empty:
-                            prccd_orig = float(price_row_orig.iloc[0].get('prccd', np.nan))
-                            ac_o = price_row_orig.iloc[0].get('adj_close', np.nan)
-                            if pd.notna(ac_o):
-                                adj_close_orig = float(ac_o)
+                    # O(log D) price lookups (original quarter date & aligned date)
+                    prccd_orig = nan
+                    adj_close_orig = nan
+                    adj_close_aligned = nan
+                    if n_px > 0:
+                        pos_o = bisect_left(px_days, q_day)
+                        idx_o = pos_o if pos_o < n_px else (n_px - 1)
+                        prccd_orig = float(px_prccd[idx_o])
+                        adj_close_orig = float(px_adj[idx_o])
 
-                        # 对齐日价格：仅当开启对齐时计算，用于 y_return
                         if align_quarter_dates:
-                            max_days_forward = 10
-                            price_row_aln = pd.DataFrame()
-                            for days_offset in range(max_days_forward + 1):
-                                search_date = aligned_date + pd.Timedelta(days=days_offset)
-                                price_row_aln = prices_t[prices_t['datadate'] == search_date]
-                                if not price_row_aln.empty:
-                                    break
-                            if price_row_aln.empty:
-                                price_row_aln = prices_t[prices_t['datadate'] <= aligned_date].tail(1)
-                            if not price_row_aln.empty:
-                                prccd_aligned = float(price_row_aln.iloc[0].get('prccd', np.nan))
-                                ac_a = price_row_aln.iloc[0].get('adj_close', np.nan)
-                                if pd.notna(ac_a):
-                                    adj_close_aligned = float(ac_a)
+                            pos_a = bisect_left(px_days, aln_day)
+                            if pos_a < n_px and px_days[pos_a] <= aln_day + 10:
+                                adj_close_aligned = float(px_adj[pos_a])
+                            elif pos_a > 0:
+                                adj_close_aligned = float(px_adj[pos_a - 1])
 
-                    # EPS, BPS, DPS
-                    eps = income_q.get('eps')
-                    net_income_raw = income_q.get('netIncome')
-                    try:
-                        net_income = float(net_income_raw) if net_income_raw is not None else np.nan
-                    except Exception:
-                        net_income = np.nan
-                    if eps is None and shares_out:
-                        eps = (net_income / shares_out) if (pd.notna(net_income) and shares_out) else np.nan
+                    eps_raw = income_q.get('eps')
+                    eps = to_float(eps_raw, nan)
+                    if eps_raw is None and not math.isnan(shares_out) and not math.isnan(net_income):
+                        eps = net_income / shares_out
 
-                    try:
-                        eps = float(eps) if eps is not None else np.nan
-                    except Exception:
-                        eps = np.nan
+                    bps = (equity / shares_out) if (not math.isnan(shares_out) and shares_out != 0.0) else nan
 
-                    bps = (equity / shares_out) if shares_out else np.nan
+                    dps = to_float(ratio_q.get('dividendPerShare'), nan)
+                    if math.isnan(dps):
+                        div_f = to_float(first_present(cash_q, 'commonDividendsPaid', 'dividendsPaid'), nan)
+                        if not math.isnan(div_f) and not math.isnan(shares_out) and shares_out != 0.0:
+                            dps = abs(div_f) / shares_out
 
-                    # DPS: prefer ratio endpoint, fallback to cashflow
-                    dps_raw = ratio_q.get('dividendPerShare')
-                    try:
-                        dps = float(dps_raw) if dps_raw is not None else np.nan
-                    except (TypeError, ValueError):
-                        dps = np.nan
-                    if pd.isna(dps):
-                        dividends_paid = cash_q.get('commonDividendsPaid') or cash_q.get('dividendsPaid')
-                        try:
-                            dps = (abs(float(dividends_paid)) / shares_out) if (dividends_paid is not None and shares_out) else np.nan
-                        except Exception:
-                            dps = np.nan
+                    cur_ratio = to_float(ratio_q.get('currentRatio'), nan)
+                    if math.isnan(cur_ratio):
+                        ca = to_float(balance_q.get('totalCurrentAssets'), nan)
+                        cl = to_float(balance_q.get('totalCurrentLiabilities'), nan)
+                        if not math.isnan(ca) and not math.isnan(cl) and cl != 0.0:
+                            cur_ratio = ca / cl
 
-                    # ratios (prefer API fields, else compute)
-                    cur_ratio = ratio_q.get('currentRatio')
-                    if cur_ratio is None:
-                        ca = balance_q.get('totalCurrentAssets')
-                        cl = balance_q.get('totalCurrentLiabilities')
-                        try:
-                            cur_ratio = (float(ca) / float(cl)) if (ca and cl and float(cl) != 0) else np.nan
-                        except Exception:
-                            cur_ratio = np.nan
+                    quick_ratio = to_float(ratio_q.get('quickRatio'), nan)
+                    if math.isnan(quick_ratio):
+                        ca = to_float(balance_q.get('totalCurrentAssets'), nan)
+                        inv = to_float(first_present(balance_q, 'inventory', 'inventoryAndOtherCurrentAssets'), nan)
+                        cl = to_float(balance_q.get('totalCurrentLiabilities'), nan)
+                        if not math.isnan(ca) and not math.isnan(cl) and cl != 0.0 and not math.isnan(inv):
+                            quick_ratio = (ca - inv) / cl
 
-                    quick_ratio = ratio_q.get('quickRatio')
-                    if quick_ratio is None:
-                        ca = balance_q.get('totalCurrentAssets')
-                        inv = balance_q.get('inventory') or balance_q.get('inventoryAndOtherCurrentAssets')
-                        cl = balance_q.get('totalCurrentLiabilities')
-                        try:
-                            quick_ratio = ((float(ca) - float(inv)) / float(cl)) if (ca and cl and float(cl) != 0 and inv is not None) else np.nan
-                        except Exception:
-                            quick_ratio = np.nan
+                    cash_ratio = to_float(ratio_q.get('cashRatio'), nan)
+                    if math.isnan(cash_ratio):
+                        cash_st = to_float(first_present(balance_q, 'cashAndShortTermInvestments'), nan)
+                        cl = to_float(balance_q.get('totalCurrentLiabilities'), nan)
+                        if not math.isnan(cash_st) and not math.isnan(cl) and cl != 0.0:
+                            cash_ratio = cash_st / cl
 
-                    cash_ratio = ratio_q.get('cashRatio')
-                    if cash_ratio is None:
-                        cash_st = balance_q.get('cashAndShortTermInvestments') or balance_q.get('cashAndShortTermInvestments', None)
-                        cl = balance_q.get('totalCurrentLiabilities')
-                        try:
-                            cash_ratio = (float(cash_st) / float(cl)) if (cash_st and cl and float(cl) != 0) else np.nan
-                        except Exception:
-                            cash_ratio = np.nan
+                    acc_rec_turnover = to_float(
+                        first_present(ratio_q, 'receivablesTurnover', 'accountsReceivableTurnover'), nan
+                    )
 
-                    acc_rec_turnover = ratio_q.get('receivablesTurnover') or ratio_q.get('accountsReceivableTurnover')
+                    debt_ratio = to_float(ratio_q.get('debtRatio'), nan)
+                    if math.isnan(debt_ratio):
+                        liabilities = to_float(balance_q.get('totalLiabilities'), nan)
+                        assets = to_float(balance_q.get('totalAssets'), nan)
+                        if not math.isnan(liabilities) and not math.isnan(assets) and assets != 0.0:
+                            debt_ratio = liabilities / assets
 
-                    debt_ratio = ratio_q.get('debtRatio')
-                    if debt_ratio is None:
-                        liabilities = balance_q.get('totalLiabilities')
-                        assets = balance_q.get('totalAssets')
-                        try:
-                            debt_ratio = (float(liabilities) / float(assets)) if (liabilities and assets and float(assets) != 0) else np.nan
-                        except Exception:
-                            debt_ratio = np.nan
+                    debt_to_equity = to_float(first_present(ratio_q, 'debtEquityRatio', 'debtToEquity'), nan)
+                    if math.isnan(debt_to_equity):
+                        liabilities = to_float(balance_q.get('totalLiabilities'), nan)
+                        if not math.isnan(liabilities) and equity != 0.0:
+                            debt_to_equity = liabilities / equity
 
-                    debt_to_equity = ratio_q.get('debtEquityRatio') or ratio_q.get('debtToEquity')
-                    if debt_to_equity is None:
-                        liabilities = balance_q.get('totalLiabilities')
-                        try:
-                            debt_to_equity = (float(liabilities) / float(equity)) if (liabilities and equity and float(equity) != 0) else np.nan
-                        except Exception:
-                            debt_to_equity = np.nan
+                    pe = to_float(ratio_q.get('priceEarningsRatio'), nan)
+                    if math.isnan(pe) and not math.isnan(prccd_orig) and not math.isnan(eps) and eps != 0.0:
+                        pe = prccd_orig / eps
 
-                    # price multiples
-                    pe = ratio_q.get('priceEarningsRatio')
-                    if pe is None:
-                        try:
-                            pe = (prccd_orig / eps) if (pd.notna(prccd_orig) and eps and eps != 0) else np.nan
-                        except Exception:
-                            pe = np.nan
+                    ps = to_float(ratio_q.get('priceToSalesRatio'), nan)
+                    pb = to_float(ratio_q.get('priceToBookRatio'), nan)
+                    if math.isnan(pb) and not math.isnan(prccd_orig) and not math.isnan(bps) and bps != 0.0:
+                        pb = prccd_orig / bps
 
-                    ps = ratio_q.get('priceToSalesRatio')
-                    pb = ratio_q.get('priceToBookRatio')
-                    if pb is None:
-                        try:
-                            pb = (prccd_orig / bps) if (pd.notna(prccd_orig) and bps and bps != 0) else np.nan
-                        except Exception:
-                            pb = np.nan
+                    roe = (net_income / equity) if (not math.isnan(net_income) and equity != 0.0) else nan
 
-                    roe = (net_income / equity) if (pd.notna(net_income) and equity and float(equity) != 0.0) else np.nan
-
-                    # --- Extract all additional ratio fields ---
-                    RATIO_FIELD_MAP = {
-                        # Profitability
-                        'grossProfitMargin': 'gross_margin',
-                        'operatingProfitMargin': 'operating_margin',
-                        'ebitdaMargin': 'ebitda_margin',
-                        'pretaxProfitMargin': 'pretax_margin',
-                        'effectiveTaxRate': 'effective_tax_rate',
-                        'ebtPerEbit': 'ebt_per_ebit',
-                        # netIncomePerEBT removed (= 1 - effective_tax_rate)
-                        # Efficiency
-                        'assetTurnover': 'asset_turnover',
-                        'fixedAssetTurnover': 'fixed_asset_turnover',
-                        'inventoryTurnover': 'inventory_turnover',
-                        'payablesTurnover': 'payables_turnover',
-                        'workingCapitalTurnoverRatio': 'wc_turnover',
-                        # Leverage
-                        'debtToAssetsRatio': 'debt_to_assets',
-                        'debtToCapitalRatio': 'debt_to_capital',
-                        'longTermDebtToCapitalRatio': 'lt_debt_to_capital',
-                        # financialLeverageRatio removed (= debt_to_equity + 1)
-                        'interestCoverageRatio': 'interest_coverage',
-                        'debtServiceCoverageRatio': 'debt_service_coverage',
-                        'debtToMarketCap': 'debt_to_mktcap',
-                        # Cash Flow
-                        'freeCashFlowPerShare': 'fcf_per_share',
-                        'operatingCashFlowPerShare': 'ocf_per_share',
-                        'cashPerShare': 'cash_per_share',
-                        'capexPerShare': 'capex_per_share',
-                        'freeCashFlowOperatingCashFlowRatio': 'fcf_to_ocf',
-                        'operatingCashFlowRatio': 'ocf_ratio',
-                        'operatingCashFlowSalesRatio': 'ocf_to_sales',
-                        'operatingCashFlowCoverageRatio': 'ocf_coverage',
-                        'shortTermOperatingCashFlowCoverageRatio': 'st_ocf_coverage',
-                        'capitalExpenditureCoverageRatio': 'capex_coverage',
-                        # Per-Share
-                        'revenuePerShare': 'revenue_per_share',
-                        'tangibleBookValuePerShare': 'tangible_bvps',
-                        'interestDebtPerShare': 'interest_debt_per_share',
-                        # Valuation
-                        'priceToEarningsGrowthRatio': 'peg',
-                        'priceToFreeCashFlowRatio': 'price_to_fcf',
-                        'priceToOperatingCashFlowRatio': 'price_to_ocf',
-                        # priceToFairValue removed (= pb)
-                        'enterpriseValueMultiple': 'ev_multiple',
-                        # Dividend
-                        'dividendPayoutRatio': 'dividend_payout',
-                        'dividendYield': 'dividend_yield',
-                        'dividendPaidAndCapexCoverageRatio': 'div_capex_coverage',
-                        # Solvency
-                        'solvencyRatio': 'solvency_ratio',
-                    }
-
-                    extra_ratios = {}
-                    for fmp_key, db_col in RATIO_FIELD_MAP.items():
-                        v = ratio_q.get(fmp_key)
-                        try:
-                            extra_ratios[db_col] = float(v) if v is not None else np.nan
-                        except (TypeError, ValueError):
-                            extra_ratios[db_col] = np.nan
-
-                    # Earnings release dates from income statement
                     filing_date = income_q.get('filingDate') or ''
-                    accepted_date = (income_q.get('acceptedDate') or '')[:10]  # trim time part
+                    accepted_date = (income_q.get('acceptedDate') or '')[:10]
 
-                    record = {
+                    record: Dict[str, Any] = {
                         'gvkey': ticker,
-                        'datadate': aligned_date.strftime('%Y-%m-%d') if align_quarter_dates else qd.strftime('%Y-%m-%d'),
+                        'datadate': date_str,
                         'tic': ticker,
                         'gsector': gsector,
                         'filing_date': filing_date,
                         'accepted_date': accepted_date,
-                        'adj_close_q': (adj_close_aligned if align_quarter_dates and pd.notna(adj_close_aligned) else adj_close_orig) if pd.notna(adj_close_orig) or pd.notna(adj_close_aligned) else np.nan,
-                        'EPS': eps if eps is not None else np.nan,
-                        'BPS': bps if bps is not None else np.nan,
-                        'DPS': dps if pd.notna(dps) else np.nan,
-                        'cur_ratio': cur_ratio if cur_ratio is not None else np.nan,
-                        'quick_ratio': quick_ratio if quick_ratio is not None else np.nan,
-                        'cash_ratio': cash_ratio if cash_ratio is not None else np.nan,
-                        'acc_rec_turnover': acc_rec_turnover if acc_rec_turnover is not None else np.nan,
-                        'debt_ratio': debt_ratio if debt_ratio is not None else np.nan,
-                        'debt_to_equity': debt_to_equity if debt_to_equity is not None else np.nan,
-                        'pe': pe if pe is not None else np.nan,
-                        'ps': ps if ps is not None else np.nan,
-                        'pb': pb if pb is not None else np.nan,
-                        'roe': roe if pd.notna(roe) else np.nan,
+                        'adj_close_q': (
+                            adj_close_aligned
+                            if (align_quarter_dates and not math.isnan(adj_close_aligned))
+                            else adj_close_orig
+                        ),
+                        'EPS': eps,
+                        'BPS': bps,
+                        'DPS': dps,
+                        'cur_ratio': cur_ratio,
+                        'quick_ratio': quick_ratio,
+                        'cash_ratio': cash_ratio,
+                        'acc_rec_turnover': acc_rec_turnover,
+                        'debt_ratio': debt_ratio,
+                        'debt_to_equity': debt_to_equity,
+                        'pe': pe,
+                        'ps': ps,
+                        'pb': pb,
+                        'roe': roe,
                         'net_income_ratio': net_income_ratio,
-                        **extra_ratios,
                     }
+                    if ratio_q:
+                        for fmp_key, db_col in ratio_field_items:
+                            v = ratio_q.get(fmp_key)
+                            tv = type(v)
+                            if tv is float:
+                                record[db_col] = v if isfinite(v) else nan
+                            elif v is None:
+                                record[db_col] = nan
+                            else:
+                                record[db_col] = to_float(v, nan)
+                    else:
+                        for _, db_col in ratio_field_items:
+                            record[db_col] = nan
                     all_records.append(record)
-                
+
             except Exception as e:
                 logger.error(f"Error fetching fundamentals for {ticker}: {e}")
                 continue
-        
+
         # Step 4: Process and combine data
         df = pd.DataFrame()
         if all_records:
             df = pd.DataFrame(all_records)
             try:
-                df = df.sort_values(['tic', 'datadate'])
-                # forward return: current quarter vs last quarter
-                # df['y_return'] = np.log(df['adj_close_q'].shift(-1) / df['adj_close_q'])
-                df['y_return'] = df.groupby('tic')['adj_close_q'].transform(lambda s: np.log(s.shift( -1) / s))
+                df = df.sort_values(['tic', 'datadate'], kind='mergesort').reset_index(drop=True)
+                adj_q = df['adj_close_q'].to_numpy(dtype=np.float64, copy=False)
+                n_rec = adj_q.size
+                y_ret = np.full(n_rec, math.nan, dtype=np.float64)
 
-                # Fill missing y_return for the last quarter of each ticker
-                # using price data (e.g., Q4 2025 y_return needs Q1 2026 price which is available even without Q1 2026 fundamentals)
-                if not prices.empty and 'datadate' in prices.columns:
-                    prices_dt = prices.copy()
-                    prices_dt['datadate'] = pd.to_datetime(prices_dt['datadate'], errors='coerce')
-                    for tic_name, grp in df.groupby('tic'):
-                        last_idx = grp.index[-1]
-                        if pd.isna(df.loc[last_idx, 'y_return']):
-                            last_qd = pd.to_datetime(df.loc[last_idx, 'datadate'])
-                            cur_price = df.loc[last_idx, 'adj_close_q']
-                            if pd.isna(cur_price) or cur_price <= 0:
-                                continue
-                            # Determine next quarter-end date
-                            next_q_end = last_qd + pd.offsets.QuarterEnd(1)
-                            # Look up price near next quarter-end from price data
-                            tic_prices = prices_dt[prices_dt['tic'] == tic_name].sort_values('datadate')
-                            if tic_prices.empty:
-                                continue
-                            # Find closest trading day to next_q_end (within 7 days before)
-                            mask_near = (tic_prices['datadate'] >= next_q_end - pd.Timedelta(days=7)) & (tic_prices['datadate'] <= next_q_end + pd.Timedelta(days=3))
-                            near_prices = tic_prices[mask_near]
-                            if near_prices.empty:
-                                # Fallback: closest price before next_q_end
-                                near_prices = tic_prices[tic_prices['datadate'] <= next_q_end + pd.Timedelta(days=3)].tail(1)
-                            if not near_prices.empty:
-                                # Pick the one closest to next_q_end
-                                near_prices = near_prices.iloc[(near_prices['datadate'] - next_q_end).abs().argsort()[:1]]
-                                next_price = near_prices.iloc[0].get('adj_close', np.nan)
-                                if pd.notna(next_price) and float(next_price) > 0:
-                                    df.loc[last_idx, 'y_return'] = np.log(float(next_price) / cur_price)
+                tic_codes, _ = pd.factorize(df['tic'], sort=False)
+                if n_rec > 1:
+                    same_tic = tic_codes[1:] == tic_codes[:-1]
+                    cur_p = adj_q[:-1]
+                    nxt_p = adj_q[1:]
+                    valid_log = same_tic & np.isfinite(cur_p) & (cur_p > 0.0) & np.isfinite(nxt_p) & (nxt_p > 0.0)
+                    safe_cur = np.where(valid_log, cur_p, 1.0)
+                    safe_nxt = np.where(valid_log, nxt_p, 1.0)
+                    with np.errstate(divide='ignore', invalid='ignore'):
+                        log_r = np.where(valid_log, np.log(safe_nxt / safe_cur), math.nan)
+                    y_ret[:-1] = np.where(np.isfinite(log_r), log_r, math.nan)
 
-                # keep only original in-range quarters
-                start_dt = pd.to_datetime(start_date)
-                end_dt = pd.to_datetime(end_date)
-                mask_in_range = pd.to_datetime(df['datadate']).between(start_dt, end_dt, inclusive='both')
-                df = df[mask_in_range].reset_index(drop=True)
-                # don't need to drop rows without y_return
-                # df = df[df['y_return'].notna()].reset_index(drop=True)
+                # Fill missing y_return for the last quarter of each ticker in O(log D) via price_index
+                if price_index:
+                    changes = np.flatnonzero(tic_codes[1:] != tic_codes[:-1]) if n_rec > 1 else np.empty(0, dtype=np.int64)
+                    last_indices = changes.tolist() + ([n_rec - 1] if n_rec > 0 else [])
+                    for last_idx in last_indices:
+                        if not math.isnan(y_ret[last_idx]):
+                            continue
+                        tic_name = df['tic'].iat[last_idx]
+                        ticker_px = price_index.get(tic_name)
+                        if ticker_px is None:
+                            continue
+                        cur_price = float(adj_q[last_idx])
+                        if not math.isfinite(cur_price) or cur_price <= 0.0:
+                            continue
+                        px_days, _, px_adj = ticker_px
+                        n_px = len(px_days)
+                        if n_px == 0:
+                            continue
+                        last_qd = pd.Timestamp(df['datadate'].iat[last_idx])
+                        next_q_end = last_qd + pd.offsets.QuarterEnd(1)
+                        nqe_day = next_q_end.toordinal() - epoch_ord
+
+                        lo = bisect_left(px_days, nqe_day - 7)
+                        hi = bisect_right(px_days, nqe_day + 3)
+                        chosen_idx = -1
+                        if lo < hi:
+                            best_diff = 10**9
+                            for k in range(lo, hi):
+                                diff = abs(px_days[k] - nqe_day)
+                                if diff < best_diff:
+                                    best_diff = diff
+                                    chosen_idx = k
+                        elif lo > 0:
+                            chosen_idx = lo - 1
+
+                        if chosen_idx >= 0:
+                            next_price = float(px_adj[chosen_idx])
+                            if math.isfinite(next_price) and next_price > 0.0:
+                                y_ret[last_idx] = math.log(next_price / cur_price)
+
+                df['y_return'] = y_ret
+
+                # Keep only original in-range quarters
+                datadate_dt = pd.to_datetime(df['datadate'])
+                mask_in_range = datadate_dt.between(start_dt, end_dt, inclusive='both')
+                df = df.loc[mask_in_range].reset_index(drop=True)
             except Exception as e:
                 logger.warning(f"Failed to compute forward y_return: {e}")
 
-        # Step 5: Return combined data
         mode = 'offline' if self.offline_mode else 'online'
         logger.info(f"Returning {len(df)} total fundamental records ({mode} mode)")
-        
         return df
 
     def get_active_trading_list(self) -> pd.DataFrame:
@@ -1005,7 +1159,7 @@ class FMPFetcher(BaseDataFetcher, DataSource):
         if not self.api_key:
             raise ValueError("FMP API key not found")
         url = f"{self.base_url}/actively-trading-list?apikey={self.api_key}"
-        response = requests.get(url)
+        response = requests.get(url, timeout=30)
         response.raise_for_status()
         data = response.json()
         return data
@@ -1015,7 +1169,7 @@ class FMPFetcher(BaseDataFetcher, DataSource):
         if not self.api_key:
             raise ValueError("FMP API key not found")
         url = f"{self.base_url}/quote?symbol={ticker}&apikey={self.api_key}"
-        response = requests.get(url)
+        response = requests.get(url, timeout=30)
         response.raise_for_status()
         data = response.json()
         return data
@@ -1025,7 +1179,7 @@ class FMPFetcher(BaseDataFetcher, DataSource):
         if not self.api_key:
             raise ValueError("FMP API key not found")
         url = f"{self.base_url}/batch-quote?symbols={','.join(tickers)}&apikey={self.api_key}"
-        response = requests.get(url)
+        response = requests.get(url, timeout=30)
         response.raise_for_status()
         data = response.json()
         return data
@@ -1033,24 +1187,32 @@ class FMPFetcher(BaseDataFetcher, DataSource):
     def get_price_data(self, tickers: pd.DataFrame,
                       start_date: str, end_date: str) -> pd.DataFrame:
         """Get price data from FMP with incremental updates."""
+        if isinstance(tickers, pd.DataFrame):
+            tickers_list = tickers['tickers'].astype(str).tolist() if 'tickers' in tickers.columns else []
+        elif tickers is not None:
+            tickers_list = [str(t) for t in tickers]
+        else:
+            tickers_list = []
+
+        if not tickers_list:
+            return pd.DataFrame()
 
         # If end_date is today in exchange timezone and current time is before market close,
         # move end_date back by one day to avoid fetching incomplete day
         now_local = pd.Timestamp.now(tz='America/New_York')
-        if now_local.date() <= pd.to_datetime(end_date).date():
+        if now_local.date() == pd.to_datetime(end_date).date():
             schedule = mcal.get_calendar(name='NYSE').schedule(start_date=end_date, end_date=end_date, tz='America/New_York')
 
             if not schedule.empty:
                 try:
                     close_time = schedule['market_close'].iloc[-1]
-                    # If user asked up to today and before close, shift end_date back one day
                     if now_local.time() < close_time.time():
                         end_date = (now_local - pd.Timedelta(days=1)).strftime('%Y-%m-%d')
                 except Exception:
                     pass
 
         # Step 1: Check database for existing data
-        existing_data = self.data_store.get_price_data(tickers['tickers'], start_date, end_date)
+        existing_data = self.data_store.get_price_data(tickers_list, start_date, end_date)
         logger.info(f"Found {len(existing_data)} existing price records in database")
 
         # Offline: return existing data only
@@ -1073,10 +1235,9 @@ class FMPFetcher(BaseDataFetcher, DataSource):
                 if ranges:
                     tickers_to_fetch[t] = ranges
         else:
-            # Prepare per-ticker dateFirstAdded lookup
-            tickers_list = tickers['tickers'].astype(str).tolist() if isinstance(tickers, pd.DataFrame) else list(tickers)
+            # Prepare per-ticker dateFirstAdded lookup without iterrows()
             if isinstance(tickers, pd.DataFrame) and 'dateFirstAdded' in tickers.columns:
-                dfa_map = {row['tickers']: row['dateFirstAdded'] for _, row in tickers[['tickers', 'dateFirstAdded']].iterrows()}
+                dfa_map = dict(zip(tickers_list, tickers['dateFirstAdded']))
             else:
                 dfa_map = {t: None for t in tickers_list}
 
@@ -1107,17 +1268,15 @@ class FMPFetcher(BaseDataFetcher, DataSource):
         all_data = []
         if tickers_to_fetch:
             logger.info(f"Fetching price data for {len(tickers_to_fetch)} tickers from FMP")
-            
-            for ticker, date_ranges in tqdm(tickers_to_fetch.items()):
-                try:
-                    # 取最小和最大日期
-                    min_date = min(start for start, _ in date_ranges)
-                    max_date = max(end for _, end in date_ranges)
 
+            for ticker, date_ranges in tqdm(tickers_to_fetch.items()):
+                min_date = min(start for start, _ in date_ranges)
+                max_date = max(end for _, end in date_ranges)
+                try:
                     url = f"{self.base_url}/historical-price-eod/full?symbol={ticker}&from={min_date}&to={max_date}&apikey={self.api_key}"
-                    response = requests.get(url)
+                    response = requests.get(url, timeout=30)
                     response.raise_for_status()
-                    
+
                     data = response.json()
 
                     if isinstance(data, dict) and 'historical' in data:
@@ -1131,19 +1290,20 @@ class FMPFetcher(BaseDataFetcher, DataSource):
                     if historical_rows:
                         ticker_data = []
                         for item in historical_rows:
+                            close_val = item.get('close')
                             record = {
                                 'gvkey': ticker,
                                 'datadate': item['date'],
                                 'tic': ticker,
-                                'prccd': item['close'],
-                                'prcod': item['open'],
-                                'prchd': item['high'],
-                                'prcld': item['low'],
-                                'cshtrd': item['volume'],
-                                'adj_close': item.get('adjClose', item['close'])
+                                'prccd': close_val,
+                                'prcod': item.get('open'),
+                                'prchd': item.get('high'),
+                                'prcld': item.get('low'),
+                                'cshtrd': item.get('volume'),
+                                'adj_close': item.get('adjClose', close_val)
                             }
                             ticker_data.append(record)
-                        
+
                         if ticker_data:
                             all_data.extend(ticker_data)
                             logger.debug(f"Fetched {len(ticker_data)} records for {ticker} ({min_date} to {max_date})")
@@ -1153,7 +1313,7 @@ class FMPFetcher(BaseDataFetcher, DataSource):
                 except Exception as e:
                     logger.warning(f"Failed to fetch price data for {ticker} ({min_date} to {max_date}): {e}")
         else:
-            logger.warning(f"No price data to fetch")
+            logger.warning("No price data to fetch")
             return existing_data
 
         # Step 4: Save new data to database
@@ -1164,9 +1324,9 @@ class FMPFetcher(BaseDataFetcher, DataSource):
             logger.info(f"Saved {rows_saved} new price records to database")
 
         # Step 5: Return combined data from database
-        final_data = self.data_store.get_price_data(tickers['tickers'].astype(str).tolist() if isinstance(tickers, pd.DataFrame) else list(tickers), start_date, end_date)
+        final_data = self.data_store.get_price_data(tickers_list, start_date, end_date)
         logger.info(f"Returning {len(final_data)} total price records")
-        
+
         return final_data
 
 
@@ -1195,6 +1355,9 @@ class DataSourceManager:
 
     def _select_best_source(self):
         """Select the best available data source."""
+        self.current_source = None
+        self.current_source_name = None
+
         # If a preferred source is specified, try to use it first
         if self.preferred_source:
             preferred_source_upper = self.preferred_source.upper()
@@ -1208,7 +1371,7 @@ class DataSourceManager:
                     else:
                         logger.warning(f"Preferred data source '{name}' is not available, falling back to automatic selection")
                         break
-        
+
         # Automatic selection (priority order)
         for name, source in self.data_sources:
             if source.is_available():
@@ -1217,26 +1380,32 @@ class DataSourceManager:
                 logger.info(f"Selected data source: {name}")
                 break
 
+    def _require_source(self):
+        if self.current_source is None:
+            raise RuntimeError("No available data source configured")
+        return self.current_source
+
     def get_sp500_components(self, date: str = None) -> pd.DataFrame:
         """Get S&P 500 components using best available source."""
-        return self.current_source.get_sp500_components(date)
+        return self._require_source().get_sp500_components(date)
 
     def get_fundamental_data(self, tickers: pd.DataFrame,
                            start_date: str, end_date: str, align_quarter_dates: bool = False) -> pd.DataFrame:
         """Get fundamental data using best available source."""
-        return self.current_source.get_fundamental_data(tickers, start_date, end_date, align_quarter_dates)
+        return self._require_source().get_fundamental_data(tickers, start_date, end_date, align_quarter_dates)
 
     def get_price_data(self, tickers: pd.DataFrame,
                       start_date: str, end_date: str) -> pd.DataFrame:
         """Get price data using best available source."""
-        return self.current_source.get_price_data(tickers, start_date, end_date)
+        return self._require_source().get_price_data(tickers, start_date, end_date)
 
     def get_news(self, ticker: str, from_date: str, to_date: str,
                  analyze_sentiment: bool = False,
                  sentiment_model: Optional[str] = None,
                  force_refresh: bool = False) -> pd.DataFrame:
         """Get news data using best available source."""
-        fetcher = getattr(self.current_source, 'get_news', None)
+        source = self._require_source()
+        fetcher = getattr(source, 'get_news', None)
         if not callable(fetcher):
             raise NotImplementedError(f"{self.current_source_name} does not support news retrieval")
         return fetcher(
@@ -1309,7 +1478,7 @@ def fetch_sp500_tickers(output_path: str = "./data/sp500_tickers.csv", preferred
 def fetch_nasdaq100_tickers(preferred_source='FMP') -> pd.DataFrame:
     """Fetch NASDAQ 100 tickers from FMP."""
     manager = get_data_manager(preferred_source=preferred_source)
-    fetcher = manager.current_source
+    fetcher = manager._require_source()
 
     url = f"{fetcher.base_url}/nasdaq-constituent?apikey={fetcher.api_key}"
     response = requests.get(url, timeout=30)
@@ -1330,18 +1499,29 @@ def get_sp500_members_at_date(target_date: str,
     """Return the set of SP500 tickers as of *target_date*.
 
     Uses the historical constituents CSV (one row per snapshot date).
-    Picks the latest snapshot whose date <= target_date.
+    Picks the latest snapshot whose date <= target_date, regardless of CSV row order.
     """
     if csv_path is None:
         csv_path = os.path.join(project_root, "data", "sp500_historical_constituents.csv")
-    df = pd.read_csv(csv_path)
-    df['date'] = pd.to_datetime(df['date'])
-    target = pd.to_datetime(target_date)
-    valid = df[df['date'] <= target]
-    if valid.empty:
+    target_day = _parse_date_to_epoch_day(target_date)
+    if target_day is None:
         return set()
-    row = valid.iloc[-1]
-    return set(row['tickers'].split(','))
+
+    best_day: Optional[int] = None
+    best_tickers: Optional[str] = None
+    with open(csv_path, mode='r', encoding='utf-8-sig', newline='') as fh:
+        reader = csv.DictReader(fh)
+        for row in reader:
+            row_day = _parse_date_to_epoch_day(row.get('date'))
+            if row_day is None or row_day > target_day:
+                continue
+            if best_day is None or row_day >= best_day:
+                best_day = row_day
+                best_tickers = row.get('tickers')
+
+    if best_tickers is None or (isinstance(best_tickers, float) and math.isnan(best_tickers)):
+        return set()
+    return {tok.strip() for tok in str(best_tickers).split(',') if tok.strip()}
 
 
 def get_all_historical_sp500_tickers(csv_path: str = None,
@@ -1349,12 +1529,24 @@ def get_all_historical_sp500_tickers(csv_path: str = None,
     """Return every ticker that has ever been in SP500 since *start_date*."""
     if csv_path is None:
         csv_path = os.path.join(project_root, "data", "sp500_historical_constituents.csv")
-    df = pd.read_csv(csv_path)
-    df['date'] = pd.to_datetime(df['date'])
-    df = df[df['date'] >= pd.to_datetime(start_date)]
+    start_day = _parse_date_to_epoch_day(start_date)
+    if start_day is None:
+        return set()
+
     all_tickers: set = set()
-    for tickers_str in df['tickers']:
-        all_tickers.update(tickers_str.split(','))
+    with open(csv_path, mode='r', encoding='utf-8-sig', newline='') as fh:
+        reader = csv.DictReader(fh)
+        for row in reader:
+            row_day = _parse_date_to_epoch_day(row.get('date'))
+            if row_day is None or row_day < start_day:
+                continue
+            raw_tickers = row.get('tickers')
+            if raw_tickers is None or (isinstance(raw_tickers, float) and math.isnan(raw_tickers)):
+                continue
+            for tok in str(raw_tickers).split(','):
+                clean = tok.strip()
+                if clean:
+                    all_tickers.add(clean)
     return all_tickers
 
 
