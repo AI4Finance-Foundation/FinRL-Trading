@@ -390,3 +390,227 @@ def test_portfolio_builder_integration_and_randomized_constraint_invariants():
         assert all(0.0 <= v <= 0.08 + 1e-12 for v in pw_r.weights.values())
         assert all(sum(a.values()) <= 0.20 + 1e-12 for a in pw_r.asset_allocations.values())
         assert pw_r.get_invested_weight() <= budget + 1e-12
+
+
+def test_review_regressions_all_six_portfolio_builder_fixes():
+    dt = pd.Timestamp("2024-02-01")
+
+    # 1. Per-group redistribution must NEVER violate per-asset max_weight
+    rankings_1 = {
+        "g1": _make_ranking("g1", ["A1", "A2", "A3"], dt),
+        "g2": _make_ranking("g2", ["B1"], dt),
+    }
+    pw1 = build_portfolio_weights(
+        active_groups=["g1", "g2"],
+        group_rankings=rankings_1,
+        exception_symbols=["A1", "A2", "A3"],
+        risk_budget=0.90,
+        regime_state="risk_on",
+        as_of_date=dt,
+        max_assets_per_group=3,
+        exception_weight_multiplier=3.0,
+        max_weight=0.30,
+        max_group_weight=0.50,
+        weighting_scheme="equal",
+    )
+    assert pw1.validate()
+    assert all(0.0 <= v <= 0.30 + 1e-12 for v in pw1.weights.values())
+    assert sum(pw1.asset_allocations["g1"].values()) <= 0.50 + 1e-12
+    assert sum(pw1.asset_allocations["g2"].values()) <= 0.30 + 1e-12
+    assert pw1.weights["B1"] == pytest.approx(0.30)
+    assert pw1.get_invested_weight() == pytest.approx(0.80)
+
+    # 2a. Invalid/zero-vol asset must NEVER receive positive weight during redistribution
+    rankings_2a = {
+        "g1": _make_ranking("g1", ["A1", "A2", "A3"], dt),
+        "g2": _make_ranking("g2", ["B_LOW", "B_HIGH", "B_ZERO"], dt),
+    }
+    pw2a = build_portfolio_weights(
+        active_groups=["g1", "g2"],
+        group_rankings=rankings_2a,
+        exception_symbols=["A1", "A2", "A3"],
+        risk_budget=0.90,
+        regime_state="risk_on",
+        as_of_date=dt,
+        max_assets_per_group=3,
+        exception_weight_multiplier=2.0,
+        max_weight=0.30,
+        max_group_weight=0.50,
+        asset_volatilities={"A1": 0.1, "A2": 0.1, "A3": 0.1, "B_LOW": 0.1, "B_HIGH": 0.4, "B_ZERO": 0.0},
+        weighting_scheme="inverse_vol",
+    )
+    assert pw2a.validate()
+    assert pw2a.weights["B_ZERO"] == 0.0
+    assert all(0.0 <= v <= 0.30 + 1e-12 for v in pw2a.weights.values())
+    assert sum(pw2a.asset_allocations["g1"].values()) <= 0.50 + 1e-12
+    assert sum(pw2a.asset_allocations["g2"].values()) <= 0.50 + 1e-12
+
+    # 2b. Inverse-vol proportionality preserved during per-group redistribution (5.0 ratio, not 1.82)
+    rankings_2b = {
+        "g1": _make_ranking("g1", ["A1", "A2", "A3"], dt),
+        "g2": _make_ranking("g2", ["B_LOW", "B_HIGH"], dt),
+    }
+    pw2b = build_portfolio_weights(
+        active_groups=["g1", "g2"],
+        group_rankings=rankings_2b,
+        exception_symbols=["A1", "A2", "A3"],
+        risk_budget=0.90,
+        regime_state="risk_on",
+        as_of_date=dt,
+        max_assets_per_group=3,
+        exception_weight_multiplier=2.0,
+        max_weight=0.35,
+        max_group_weight=0.50,
+        asset_volatilities={"A1": 0.1, "A2": 0.1, "A3": 0.1, "B_LOW": 0.1, "B_HIGH": 0.5},
+        weighting_scheme="inverse_vol",
+    )
+    assert pw2b.validate()
+    assert all(0.0 <= v <= 0.35 + 1e-12 for v in pw2b.weights.values())
+    # g2 total is 0.40 -> B_LOW = 0.5/6 * 0.40 = 1/3, B_HIGH = 0.1/6 * 0.40 = 1/15 -> ratio == 5.0
+    assert pw2b.weights["B_LOW"] / pw2b.weights["B_HIGH"] == pytest.approx(5.0)
+
+    # 3. 0.0 <= exc_mult < 1.0 must NOT bypass caps via fast path
+    pw3 = build_portfolio_weights(
+        active_groups=["g1"],
+        group_rankings={"g1": _make_ranking("g1", ["A1", "A2"], dt)},
+        exception_symbols=["A1"],
+        risk_budget=1.0,
+        regime_state="risk_on",
+        as_of_date=dt,
+        max_assets_per_group=2,
+        exception_weight_multiplier=0.5,
+        max_weight=0.30,
+        weighting_scheme="equal",
+    )
+    assert pw3.validate()
+    assert all(0.0 <= v <= 0.30 + 1e-12 for v in pw3.weights.values())
+    assert pw3.weights["A2"] == pytest.approx(0.30)
+    assert pw3.weights["A1"] == pytest.approx(0.30)
+    assert pw3.get_invested_weight() == pytest.approx(0.60)
+
+    # 4. Fast path vs general path parity & apply_exception_multiplier preserve_total for exc_mult < 1.0
+    rankings_4 = {
+        "g1": _make_ranking("g1", ["A1", "A2"], dt),
+        "g2": _make_ranking("g2", ["B1", "B2"], dt),
+    }
+    pw4_eq = build_portfolio_weights(
+        active_groups=["g1", "g2"],
+        group_rankings=rankings_4,
+        exception_symbols=["A1"],
+        risk_budget=1.0,
+        regime_state="risk_on",
+        as_of_date=dt,
+        exception_weight_multiplier=0.5,
+        weighting_scheme="equal",
+    )
+    pw4_iv = build_portfolio_weights(
+        active_groups=["g1", "g2"],
+        group_rankings=rankings_4,
+        exception_symbols=["A1"],
+        risk_budget=1.0,
+        regime_state="risk_on",
+        as_of_date=dt,
+        exception_weight_multiplier=0.5,
+        asset_volatilities={"A1": 0.2, "A2": 0.2, "B1": 0.2, "B2": 0.2},
+        weighting_scheme="inverse_vol",
+    )
+    assert pw4_eq.get_invested_weight() == pytest.approx(1.0)
+    assert pw4_iv.get_invested_weight() == pytest.approx(1.0)
+    for sym in ("A1", "A2", "B1", "B2"):
+        assert pw4_eq.weights[sym] == pytest.approx(pw4_iv.weights[sym])
+
+    scaled_down = apply_exception_multiplier({"A": 0.25, "B": 0.25}, ["A"], 0.5, preserve_total=True)
+    assert sum(scaled_down.values()) == pytest.approx(0.50)
+    assert scaled_down["A"] / scaled_down["B"] == pytest.approx(0.5)
+
+    # 5. Cross-group shared symbols: exact sync with asset_allocations, no k^2 inflation, no group cap breach
+    rankings_5a = {
+        "g1": _make_ranking("g1", ["NVDA", "AMD"], dt),
+        "g2": _make_ranking("g2", ["NVDA", "INTC"], dt),
+    }
+    pw5a = build_portfolio_weights(
+        active_groups=["g1", "g2"],
+        group_rankings=rankings_5a,
+        exception_symbols=[],
+        risk_budget=1.0,
+        regime_state="risk_on",
+        as_of_date=dt,
+        weighting_scheme="equal",
+    )
+    assert pw5a.weights["NVDA"] == pytest.approx(0.50)
+    assert sum(pw5a.asset_allocations["g1"].values()) + sum(pw5a.asset_allocations["g2"].values()) == pytest.approx(1.0)
+
+    pw5b = build_portfolio_weights(
+        active_groups=["g1", "g2"],
+        group_rankings=rankings_5a,
+        exception_symbols=[],
+        risk_budget=1.0,
+        regime_state="risk_on",
+        as_of_date=dt,
+        max_group_weight=0.60,
+        weighting_scheme="equal",
+    )
+    assert pw5b.weights["NVDA"] == pytest.approx(0.50)
+    assert pw5b.weights["AMD"] == pytest.approx(0.25)
+    assert pw5b.weights["INTC"] == pytest.approx(0.25)
+
+    rankings_5c = {
+        "g1": _make_ranking("g1", ["NVDA", "AMD"], dt),
+        "g2": _make_ranking("g2", ["NVDA", "INTC"], dt),
+        "g3": _make_ranking("g3", ["X1", "X2"], dt),
+    }
+    pw5c = build_portfolio_weights(
+        active_groups=["g1", "g2", "g3"],
+        group_rankings=rankings_5c,
+        exception_symbols=[],
+        risk_budget=1.0,
+        regime_state="risk_on",
+        as_of_date=dt,
+        max_weight=0.25,
+        max_group_weight=0.35,
+        weighting_scheme="equal",
+    )
+    assert pw5c.validate()
+    assert all(0.0 <= v <= 0.25 + 1e-12 for v in pw5c.weights.values())
+    assert all(sum(a.values()) <= 0.35 + 1e-12 for a in pw5c.asset_allocations.values())
+    assert pw5c.weights["NVDA"] == pytest.approx(0.25)
+    assert sum(pw5c.asset_allocations["g3"].values()) <= 0.35 + 1e-12
+    # Exact synchronization between weights and summed asset_allocations
+    for sym in pw5c.weights:
+        alloc_sum = sum(a.get(sym, 0.0) for a in pw5c.asset_allocations.values())
+        assert pw5c.weights[sym] == pytest.approx(alloc_sum)
+
+    # 6. Subnormal volatility (1e-320) and total_raw overflow (1e-308) must not collapse portfolio to 0
+    pw6a = build_portfolio_weights(
+        active_groups=["g1"],
+        group_rankings={"g1": _make_ranking("g1", ["A", "B"], dt)},
+        exception_symbols=[],
+        risk_budget=1.0,
+        regime_state="risk_on",
+        as_of_date=dt,
+        max_weight=0.60,
+        asset_volatilities={"A": 1e-320, "B": 0.1},
+        weighting_scheme="inverse_vol",
+    )
+    assert pw6a.validate()
+    assert pw6a.weights["A"] == pytest.approx(0.60)
+    assert pw6a.weights["B"] == pytest.approx(0.40)
+
+    pw6b = build_portfolio_weights(
+        active_groups=["g1", "g2"],
+        group_rankings={
+            "g1": _make_ranking("g1", ["A1", "A2"], dt),
+            "g2": _make_ranking("g2", ["B1", "B2"], dt),
+        },
+        exception_symbols=[],
+        risk_budget=1.0,
+        regime_state="risk_on",
+        as_of_date=dt,
+        asset_volatilities={"A1": 1e-308, "A2": 1e-308, "B1": 1e-308, "B2": 1e-308},
+        weighting_scheme="inverse_vol",
+    )
+    assert pw6b.validate()
+    assert pw6b.get_invested_weight() == pytest.approx(1.0)
+    for sym in ("A1", "A2", "B1", "B2"):
+        assert pw6b.weights[sym] == pytest.approx(0.25)
+

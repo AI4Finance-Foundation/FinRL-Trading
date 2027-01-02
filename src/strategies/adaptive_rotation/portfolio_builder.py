@@ -105,28 +105,43 @@ def _extract_inverse_vol_raw_weights(
     volatilities: Optional[Dict[str, float]],
 ) -> np.ndarray:
     """
-    Build positive raw weights proportional to 1 / volatility for valid entries.
+    Build positive raw weights proportional to 1 / volatility for valid entries,
+    scaled by ``min_vol`` so all valid entries lie in ``(0, 1]`` without overflow.
 
     Entries with missing, zero, negative, or non-finite volatility receive 0.0
     weight so they never cause division by zero or inf/nan propagation.
     """
     n = len(keys)
-    raw = np.zeros(n, dtype=np.float64)
-    if not volatilities:
-        return raw
+    if n == 0 or not volatilities:
+        return np.zeros(n, dtype=np.float64)
 
     v_get = volatilities.get
     inf = _INF
-    vals = raw.tolist()
+    vols = [0.0] * n
+    has_valid = False
+    min_vol = inf
     for i, key in enumerate(keys):
         vol = v_get(key)
         if type(vol) is float:
-            if 0.0 < vol < inf:
-                vals[i] = 1.0 / vol
-        elif type(vol) is int or (vol is not None and not isinstance(vol, bool) and isinstance(vol, (np.floating, np.integer))):
+            fvol = vol
+        elif type(vol) is int or (
+            vol is not None
+            and not isinstance(vol, bool)
+            and isinstance(vol, (np.floating, np.integer))
+        ):
             fvol = float(vol)
-            if 0.0 < fvol < inf:
-                vals[i] = 1.0 / fvol
+        else:
+            continue
+        if 0.0 < fvol < inf:
+            vols[i] = fvol
+            has_valid = True
+            if fvol < min_vol:
+                min_vol = fvol
+
+    if not has_valid:
+        return np.zeros(n, dtype=np.float64)
+
+    vals = [min_vol / v if v > 0.0 else 0.0 for v in vols]
     return np.asarray(vals, dtype=np.float64)
 
 
@@ -143,22 +158,30 @@ def _waterfill_allocate_array(
     if n == 0 or budget <= 0.0:
         return np.zeros(n, dtype=np.float64)
 
-    if max_weight is None:
-        total_raw = float(raw_weights.sum())
-        if not (0.0 < total_raw < _INF):
-            return np.zeros(n, dtype=np.float64)
-        return raw_weights * (budget / total_raw)
-
-    pos_mask = raw_weights > 0.0
-    active_count = int(pos_mask.sum())
-    if active_count == 0:
+    pos_mask = np.isfinite(raw_weights) & (raw_weights > 0.0)
+    if not pos_mask.any():
         return np.zeros(n, dtype=np.float64)
 
+    clean = np.where(pos_mask, raw_weights, 0.0)
+    max_raw = float(clean.max())
+    if not (max_raw > 0.0):
+        return np.zeros(n, dtype=np.float64)
+
+    # Defensively scale by max_raw into [0, 1] to eliminate total_raw overflow
+    scaled = clean / max_raw
+
+    if max_weight is None:
+        total_raw = float(scaled.sum())
+        if not (total_raw > 0.0):
+            return np.zeros(n, dtype=np.float64)
+        return (scaled / total_raw) * budget
+
+    active_count = int(pos_mask.sum())
     effective_budget = min(budget, active_count * max_weight)
 
     # Fast path: single unconstrained proportional split already respects cap
-    total_raw = float(raw_weights.sum())
-    trial = raw_weights * (effective_budget / total_raw)
+    total_raw = float(scaled.sum())
+    trial = (scaled / total_raw) * effective_budget
     if float(trial.max()) <= max_weight + 1e-15:
         if max_weight < float(trial.max()):
             np.minimum(trial, max_weight, out=trial)
@@ -172,13 +195,13 @@ def _waterfill_allocate_array(
     for _ in range(active_count):
         if remaining <= _TOL:
             break
-        free_raw = raw_weights[free_mask]
+        free_raw = scaled[free_mask]
         free_sum = float(free_raw.sum())
-        if not (0.0 < free_sum < _INF):
+        if not (free_sum > 0.0):
             break
 
         free_idx = np.flatnonzero(free_mask)
-        proposals = free_raw * (remaining / free_sum)
+        proposals = (free_raw / free_sum) * remaining
         capped_local = proposals > max_weight
         if not capped_local.any():
             alloc[free_idx] = proposals
@@ -247,10 +270,17 @@ def _enforce_portfolio_constraints_array(
 
     # Step 2: Enforce per-group max_group_weight while keeping per-asset max_weight
     # and conserving target_budget by redistributing excess into non-saturated groups/assets.
-    max_possible_total = min(target_budget, n_groups * max_group_weight)
+    active_mask = (base_raw > 0.0).astype(np.float64)
+    active_per_group = _compute_group_sums(active_mask, group_starts, group_ends, strict_starts)
+    if max_weight is None:
+        eff_group_cap = np.full(n_groups, max_group_weight, dtype=np.float64)
+    else:
+        eff_group_cap = np.minimum(max_group_weight, active_per_group * max_weight)
+
+    max_possible_total = min(target_budget, float(eff_group_cap.sum()))
     for _ in range(n_groups + 2):
         group_sums = _compute_group_sums(alloc, group_starts, group_ends, strict_starts)
-        over_groups = group_sums > max_group_weight + 1e-12
+        over_groups = group_sums > eff_group_cap + 1e-12
         if not over_groups.any():
             break
 
@@ -259,7 +289,7 @@ def _enforce_portfolio_constraints_array(
             e_i = int(group_ends[g])
             if e_i > s_i:
                 alloc[s_i:e_i] = _waterfill_allocate_array(
-                    alloc[s_i:e_i], max_group_weight, max_weight
+                    base_raw[s_i:e_i], float(eff_group_cap[g]), max_weight
                 )
 
         current_total = float(alloc.sum())
@@ -268,25 +298,16 @@ def _enforce_portfolio_constraints_array(
             break
 
         group_sums = _compute_group_sums(alloc, group_starts, group_ends, strict_starts)
-        group_headroom = np.maximum(0.0, max_group_weight - group_sums)
+        group_headroom = np.maximum(0.0, eff_group_cap - group_sums)
         if float(group_headroom.max()) <= _TOL:
             break
 
-        asset_headroom = (
-            np.full(n, _INF, dtype=np.float64)
-            if max_weight is None
-            else np.maximum(0.0, max_weight - alloc)
-        )
         group_headroom_rep = np.repeat(group_headroom, group_ends - group_starts)
-        eligible_raw = np.where(
-            (asset_headroom > _TOL) & (group_headroom_rep > _TOL),
-            base_raw,
-            0.0,
-        )
+        eligible_raw = np.where((active_mask > 0.0) & (group_headroom_rep > _TOL), base_raw, 0.0)
         if float(eligible_raw.sum()) <= _TOL:
             break
 
-        # Water-fill deficit across groups with heterogeneous per-group headroom
+        # Water-fill deficit across groups bounded by true effective group headroom
         g_raw = _compute_group_sums(eligible_raw, group_starts, group_ends, strict_starts)
         g_cap_rem = group_headroom.copy()
         g_add = np.zeros(n_groups, dtype=np.float64)
@@ -308,20 +329,170 @@ def _enforce_portfolio_constraints_array(
         for g in np.flatnonzero(g_add > _TOL):
             s_i = int(group_starts[g])
             e_i = int(group_ends[g])
-            rem_g_budget = min(float(g_add[g]), float(group_headroom[g]))
-            if rem_g_budget <= _TOL:
+            if e_i <= s_i:
                 continue
-            if max_weight is not None:
-                cur_g = alloc[s_i:e_i]
-                head_g = np.maximum(0.0, max_weight - cur_g)
-                if float(head_g.sum()) <= _TOL:
+            new_g_budget = min(float(group_sums[g] + g_add[g]), float(eff_group_cap[g]))
+            if new_g_budget > float(group_sums[g]) + _TOL:
+                alloc[s_i:e_i] = _waterfill_allocate_array(
+                    base_raw[s_i:e_i], new_g_budget, max_weight
+                )
+
+    return np.where(np.isfinite(alloc) & (alloc > 0.0), alloc, 0.0)
+
+
+def _enforce_shared_portfolio_constraints_array(
+    slot_raw: np.ndarray,
+    slot_to_unique: np.ndarray,
+    n_unique: int,
+    group_starts: np.ndarray,
+    group_ends: np.ndarray,
+    strict_starts: bool,
+    n_groups: int,
+    target_budget: float,
+    max_weight: Optional[float],
+    max_group_weight: Optional[float],
+) -> np.ndarray:
+    """
+    Jointly project per-group slot weights onto per-unique-symbol ``max_weight``,
+    per-group ``max_group_weight``, and total ``target_budget`` while preserving
+    exact synchronization between slot allocations and aggregated unique weights.
+    """
+    n_slots = slot_raw.size
+    if n_slots == 0 or target_budget <= 0.0:
+        return np.zeros(n_slots, dtype=np.float64)
+
+    base_raw = np.where(np.isfinite(slot_raw) & (slot_raw > 0.0), slot_raw, 0.0)
+    total_raw = float(base_raw.sum())
+    if total_raw <= 0.0:
+        return np.zeros(n_slots, dtype=np.float64)
+
+    alloc = (base_raw / total_raw) * target_budget
+
+    sym_sums = np.bincount(slot_to_unique, weights=alloc, minlength=n_unique)
+    sym_over = max_weight is not None and float(sym_sums.max()) > max_weight + 1e-12
+    grp_over = (
+        max_group_weight is not None
+        and n_groups > 0
+        and group_starts.size > 0
+        and bool(
+            (_compute_group_sums(alloc, group_starts, group_ends, strict_starts) > max_group_weight + 1e-12).any()
+        )
+    )
+    if not sym_over and not grp_over:
+        return alloc
+
+    has_group_cap = max_group_weight is not None and n_groups > 0 and group_starts.size > 0
+    if has_group_cap:
+        active_per_group = _compute_group_sums(
+            (base_raw > 0.0).astype(np.float64), group_starts, group_ends, strict_starts
+        )
+        if max_weight is None:
+            eff_group_cap = np.full(n_groups, max_group_weight, dtype=np.float64)
+        else:
+            eff_group_cap = np.minimum(max_group_weight, active_per_group * max_weight)
+        max_possible_total = min(target_budget, float(eff_group_cap.sum()))
+    else:
+        eff_group_cap = None
+        max_possible_total = (
+            min(target_budget, n_unique * max_weight) if max_weight is not None else target_budget
+        )
+
+    max_iters = n_unique + n_groups + 4
+    for _ in range(max_iters):
+        # 1. Enforce per-unique-symbol max_weight by scaling each over-cap symbol's slots
+        if max_weight is not None:
+            sym_sums = np.bincount(slot_to_unique, weights=alloc, minlength=n_unique)
+            over_u = np.flatnonzero(sym_sums > max_weight + 1e-12)
+            if over_u.size > 0:
+                for u in over_u:
+                    alloc[slot_to_unique == u] *= max_weight / float(sym_sums[u])
+
+        # 2. Enforce per-group max_group_weight by scaling each over-cap group's slots
+        if has_group_cap:
+            group_sums = _compute_group_sums(alloc, group_starts, group_ends, strict_starts)
+            over_g = np.flatnonzero(group_sums > eff_group_cap + 1e-12)
+            if over_g.size > 0:
+                for g in over_g:
+                    s_i = int(group_starts[g])
+                    e_i = int(group_ends[g])
+                    if e_i > s_i:
+                        alloc[s_i:e_i] *= float(eff_group_cap[g]) / float(group_sums[g])
+
+        sym_sums = np.bincount(slot_to_unique, weights=alloc, minlength=n_unique)
+        sym_viol = max_weight is not None and bool((sym_sums > max_weight + 1e-12).any())
+        if has_group_cap:
+            group_sums = _compute_group_sums(alloc, group_starts, group_ends, strict_starts)
+            grp_viol = bool((group_sums > eff_group_cap + 1e-12).any())
+        else:
+            grp_viol = False
+
+        if sym_viol or grp_viol:
+            continue
+
+        current_total = float(alloc.sum())
+        deficit = max_possible_total - current_total
+        if deficit <= _TOL:
+            break
+
+        sym_headroom_slot = (
+            np.full(n_slots, _INF, dtype=np.float64)
+            if max_weight is None
+            else np.maximum(0.0, max_weight - sym_sums[slot_to_unique])
+        )
+        if has_group_cap:
+            group_headroom = np.maximum(0.0, eff_group_cap - group_sums)
+            group_headroom_slot = np.repeat(group_headroom, group_ends - group_starts)
+        else:
+            group_headroom = None
+            group_headroom_slot = np.full(n_slots, _INF, dtype=np.float64)
+
+        eligible = (base_raw > 0.0) & (sym_headroom_slot > _TOL) & (group_headroom_slot > _TOL)
+        if not eligible.any():
+            break
+        elig_raw = np.where(eligible, base_raw, 0.0)
+
+        if has_group_cap:
+            g_raw = _compute_group_sums(elig_raw, group_starts, group_ends, strict_starts)
+            g_sym_headroom = (
+                np.full(n_groups, _INF, dtype=np.float64)
+                if max_weight is None
+                else _compute_group_sums(sym_headroom_slot, group_starts, group_ends, strict_starts)
+            )
+            g_cap_rem = np.minimum(group_headroom, g_sym_headroom)
+            g_add = np.zeros(n_groups, dtype=np.float64)
+            rem_def = deficit
+            for _ in range(n_groups):
+                avail = (g_cap_rem > _TOL) & (g_raw > _TOL)
+                if not avail.any() or rem_def <= _TOL:
+                    break
+                sub = _waterfill_allocate_array(np.where(avail, g_raw, 0.0), rem_def, None)
+                over = avail & (sub > g_cap_rem + 1e-15)
+                if not over.any():
+                    g_add += sub
+                    rem_def = 0.0
+                    break
+                g_add[over] += g_cap_rem[over]
+                rem_def -= float(g_cap_rem[over].sum())
+                g_cap_rem[over] = 0.0
+
+            added_any = False
+            for g in np.flatnonzero(g_add > _TOL):
+                s_i = int(group_starts[g])
+                e_i = int(group_ends[g])
+                if e_i <= s_i:
                     continue
-                alloc[s_i:e_i] = cur_g + _waterfill_allocate_array(head_g, rem_g_budget, None)
-            else:
-                sub_raw = eligible_raw[s_i:e_i]
-                sub_sum = float(sub_raw.sum())
-                if sub_sum > _TOL:
-                    alloc[s_i:e_i] = alloc[s_i:e_i] + sub_raw * (rem_g_budget / sub_sum)
+                g_slice_raw = elig_raw[s_i:e_i]
+                sub_alloc = _waterfill_allocate_array(g_slice_raw, float(g_add[g]), None)
+                if float(sub_alloc.sum()) > _TOL:
+                    alloc[s_i:e_i] += sub_alloc
+                    added_any = True
+            if not added_any:
+                break
+        else:
+            sub_alloc = _waterfill_allocate_array(elig_raw, deficit, None)
+            if float(sub_alloc.sum()) <= _TOL:
+                break
+            alloc += sub_alloc
 
     return np.where(np.isfinite(alloc) & (alloc > 0.0), alloc, 0.0)
 
@@ -555,7 +726,7 @@ def apply_exception_multiplier(
         if preserve_total:
             new_total = sum(updated.values())
             orig_total = sum(weights.values())
-            if new_total > orig_total > 0.0:
+            if new_total > 0.0 and orig_total > 0.0 and new_total != orig_total:
                 scale = orig_total / new_total
                 for sym in updated:
                     updated[sym] *= scale
@@ -574,7 +745,7 @@ def apply_exception_multiplier(
         sanitized[sym] = fw
         new_total += fw
 
-    if preserve_total and new_total > orig_total > 0.0:
+    if preserve_total and new_total > 0.0 and orig_total > 0.0 and new_total != orig_total:
         scale = orig_total / new_total
         for sym in sanitized:
             sanitized[sym] *= scale
@@ -824,59 +995,62 @@ def build_portfolio_weights(
         group_budgets = dict.fromkeys(valid_groups, g_w)
         group_budget_list = [g_w] * n_groups
     else:
-        # Extract 1/vol per asset ONCE and derive group representative vol (1 / mean_vol) in the same pass
+        # Extract valid asset vols ONCE and compute overflow-safe scaled 1/vol group weights
         inv_vol_groups = []
-        group_raw_list = [0.0] * n_groups
+        group_vols = [0.0] * n_groups
         if asset_volatilities:
             v_get = asset_volatilities.get
             inf = _INF
             for g_idx, (g_name, assets) in enumerate(zip(valid_groups, group_assets_list)):
                 direct = v_get(g_name)
-                direct_inv = 0.0
+                direct_vol = 0.0
                 if type(direct) is float:
                     if 0.0 < direct < inf:
-                        direct_inv = 1.0 / direct
+                        direct_vol = direct
                 elif type(direct) is int or (
                     direct is not None and not isinstance(direct, bool) and isinstance(direct, (np.floating, np.integer))
                 ):
                     fd = float(direct)
                     if 0.0 < fd < inf:
-                        direct_inv = 1.0 / fd
+                        direct_vol = fd
 
-                invs = []
-                inv_append = invs.append
-                vol_sum = 0.0
-                v_cnt = 0
+                asset_vols_g: List[float] = []
+                av_append = asset_vols_g.append
+                v_max = 0.0
                 for sym in assets:
                     vol = v_get(sym)
                     if type(vol) is float:
-                        if 0.0 < vol < inf:
-                            inv_append(1.0 / vol)
-                            vol_sum += vol
-                            v_cnt += 1
-                        else:
-                            inv_append(0.0)
+                        fvol = vol
                     elif type(vol) is int or (
                         vol is not None and not isinstance(vol, bool) and isinstance(vol, (np.floating, np.integer))
                     ):
                         fvol = float(vol)
-                        if 0.0 < fvol < inf:
-                            inv_append(1.0 / fvol)
-                            vol_sum += fvol
-                            v_cnt += 1
-                        else:
-                            inv_append(0.0)
                     else:
-                        inv_append(0.0)
-                inv_vol_groups.append(invs)
-                if direct_inv > 0.0:
-                    group_raw_list[g_idx] = direct_inv
-                elif v_cnt > 0 and vol_sum > 0.0:
-                    group_raw_list[g_idx] = v_cnt / vol_sum
+                        fvol = 0.0
+                    if 0.0 < fvol < inf:
+                        av_append(fvol)
+                        if fvol > v_max:
+                            v_max = fvol
+                    else:
+                        av_append(0.0)
+                inv_vol_groups.append(asset_vols_g)
+                if direct_vol > 0.0:
+                    group_vols[g_idx] = direct_vol
+                elif v_max > 0.0:
+                    scaled_sum = sum(v / v_max for v in asset_vols_g if v > 0.0)
+                    group_vols[g_idx] = (scaled_sum / len(asset_vols_g)) * v_max
         else:
             inv_vol_groups = [[0.0] * len(assets) for assets in group_assets_list]
 
-        group_raw = np.asarray(group_raw_list, dtype=np.float64)
+        valid_g_vols = [gv for gv in group_vols if gv > 0.0]
+        if valid_g_vols:
+            min_g_vol = min(valid_g_vols)
+            group_raw = np.asarray(
+                [min_g_vol / gv if gv > 0.0 else 0.0 for gv in group_vols],
+                dtype=np.float64,
+            )
+        else:
+            group_raw = np.zeros(n_groups, dtype=np.float64)
         group_budget_arr = _waterfill_allocate_array(group_raw, budget, group_cap)
         group_budget_list = group_budget_arr.tolist()
         group_budgets = dict(zip(valid_groups, group_budget_list))
@@ -884,26 +1058,27 @@ def build_portfolio_weights(
     exc_set = set(exc_unique)
     use_exc = bool(exc_set) and exc_mult != 1.0
 
-    # Fast C-dict path for equal weighting when caps do not bind and symbols are unique across groups
-    if resolved_scheme == "equal":
-        max_w_pos = (max(group_budget_list) / min_group_size) * (exc_mult if use_exc else 1.0)
-        max_g_pos = max(group_budget_list) * (exc_mult if use_exc else 1.0)
+    # Fast C-dict path for equal weighting when exc_mult >= 1.0, caps do not bind, and symbols are unique
+    if resolved_scheme == "equal" and (not use_exc or exc_mult > 1.0):
+        scale = 1.0
+        if use_exc:
+            pre_total = 0.0
+            for top_assets, na, gb in zip(group_assets_list, group_sizes, group_budget_list):
+                if gb <= 0.0:
+                    continue
+                nh = len(exc_set.intersection(top_assets))
+                pre_total += (gb / na) * (na + (exc_mult - 1.0) * nh) if nh else gb
+            eff_total = sum(group_budget_list)
+            if pre_total > eff_total > 0.0:
+                scale = eff_total / pre_total
+
+        mult_factor = (exc_mult if use_exc else 1.0) * scale
+        max_w_pos = (max(group_budget_list) / min_group_size) * mult_factor
+        max_g_pos = max(group_budget_list) * mult_factor
         caps_ok = (asset_cap is None or max_w_pos <= asset_cap) and (
             group_cap is None or max_g_pos <= group_cap
         )
         if caps_ok:
-            scale = 1.0
-            if use_exc:
-                pre_total = 0.0
-                for top_assets, na, gb in zip(group_assets_list, group_sizes, group_budget_list):
-                    if gb <= 0.0:
-                        continue
-                    nh = len(exc_set.intersection(top_assets))
-                    pre_total += (gb / na) * (na + (exc_mult - 1.0) * nh) if nh else gb
-                eff_total = sum(group_budget_list)
-                if pre_total > eff_total > 0.0:
-                    scale = eff_total / pre_total
-
             all_w: Dict[str, float] = {}
             allocs: Dict[str, Dict[str, float]] = {}
             shared = False
@@ -937,7 +1112,7 @@ def build_portfolio_weights(
                     asset_allocations=allocs,
                 )
 
-    # Step 3: General vectorized path (inverse-volatility, binding caps, or cross-group shared symbols)
+    # Step 3: General vectorized path (inverse-volatility, exc_mult < 1, binding caps, or shared symbols)
     symbols: List[str] = []
     sym_extend = symbols.extend
     group_starts_list: List[int] = []
@@ -954,7 +1129,16 @@ def build_portfolio_weights(
             w_sub = eff_sub / n_g if asset_cap is None else min(eff_sub / n_g, asset_cap)
             sub_list = [w_sub] * n_g
         else:
-            sub_raw = np.asarray(inv_vol_groups[g_idx], dtype=np.float64)
+            asset_vols_g = inv_vol_groups[g_idx]
+            pos_vols = [v for v in asset_vols_g if v > 0.0]
+            if pos_vols:
+                min_v = min(pos_vols)
+                sub_raw = np.asarray(
+                    [min_v / v if v > 0.0 else 0.0 for v in asset_vols_g],
+                    dtype=np.float64,
+                )
+            else:
+                sub_raw = np.zeros(n_g, dtype=np.float64)
             sub_list = _waterfill_allocate_array(sub_raw, gb, asset_cap).tolist()
 
         group_starts_list.append(len(symbols))
@@ -1001,7 +1185,7 @@ def build_portfolio_weights(
             asset_allocations[g_name] = dict(zip(symbols[s_i:e_i], weights_list[s_i:e_i]))
         invested_weight = float(weights_arr.sum())
     else:
-        # Rare path: symbols shared across multiple groups
+        # Rare path: symbols shared across multiple groups — keep slot_weights as true per-group contributions
         sym_to_unique: Dict[str, int] = {}
         unique_syms: List[str] = []
         slot_to_unique_list: List[int] = []
@@ -1015,40 +1199,32 @@ def build_portfolio_weights(
 
         slot_to_unique = np.asarray(slot_to_unique_list, dtype=np.int64)
         n_unique = len(unique_syms)
-        unique_weights = np.bincount(slot_to_unique, weights=weights_arr, minlength=n_unique)
+        slot_raw = weights_arr.copy()
 
-        # Step 4: Apply exception multiplier (deduplicated on unique symbols)
+        # Step 4: Apply exception multiplier once per slot of an exception symbol
         if use_exc:
-            for sym in exc_set:
-                u_idx = sym_to_unique.get(sym)
-                if u_idx is not None:
-                    unique_weights[u_idx] *= exc_mult
+            for i, sym in enumerate(symbols):
+                if sym in exc_set:
+                    slot_raw[i] *= exc_mult
 
-        # Step 5a: Enforce per-asset cap + total budget on aggregated unique symbols
-        unique_weights = _waterfill_allocate_array(unique_weights, budget, asset_cap)
+        # Step 5: Jointly project slot weights onto unique-symbol cap, per-group cap, and total budget
+        slot_weights = _enforce_shared_portfolio_constraints_array(
+            slot_raw,
+            slot_to_unique=slot_to_unique,
+            n_unique=n_unique,
+            group_starts=group_starts_arr,
+            group_ends=group_ends_arr,
+            strict_starts=strict_starts,
+            n_groups=n_groups,
+            target_budget=budget,
+            max_weight=asset_cap,
+            max_group_weight=group_cap,
+        )
 
-        # Step 5b: Project back to contiguous group slots and enforce per-group cap
-        slot_weights = unique_weights[slot_to_unique]
-        if group_cap is not None:
-            slot_weights = _enforce_portfolio_constraints_array(
-                slot_weights,
-                group_starts=group_starts_arr,
-                group_ends=group_ends_arr,
-                strict_starts=strict_starts,
-                n_groups=n_groups,
-                target_budget=budget,
-                max_weight=asset_cap,
-                max_group_weight=group_cap,
-            )
-            # Final aggregation ensures per-asset cap & budget remain exact
-            agg_weights = np.bincount(slot_to_unique, weights=slot_weights, minlength=n_unique)
-            if asset_cap is not None and float(agg_weights.max()) > asset_cap + 1e-12:
-                agg_weights = _waterfill_allocate_array(agg_weights, min(budget, float(agg_weights.sum())), asset_cap)
-            all_weights = dict(zip(unique_syms, agg_weights.tolist()))
-            invested_weight = float(agg_weights.sum())
-        else:
-            all_weights = dict(zip(unique_syms, unique_weights.tolist()))
-            invested_weight = float(unique_weights.sum())
+        # Step 6: Aggregate unique symbol weights directly from final slot contributions
+        agg_weights = np.bincount(slot_to_unique, weights=slot_weights, minlength=n_unique)
+        all_weights = dict(zip(unique_syms, agg_weights.tolist()))
+        invested_weight = float(agg_weights.sum())
 
         slot_weights_list = slot_weights.tolist()
         asset_allocations = {}
