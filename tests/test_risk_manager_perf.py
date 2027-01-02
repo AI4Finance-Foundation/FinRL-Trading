@@ -307,3 +307,46 @@ def test_check_stops_and_update_peaks_exact_equivalence_and_immutability():
     for s, snap in orig_entry.items():
         p = positions[s]
         assert (p.entry_price, p.peak_price, p.in_cooldown, p.cooldown_until) == snap
+
+
+def test_review_regression_check_stops_guards_bool_none_complex_entry_peak_and_thresholds():
+    dt = pd.Timestamp("2024-02-01")
+
+    # 1. bool entry_price must NOT be treated as $1.00 -> matches check_position_stops (no stop)
+    pos1 = PositionState("AAPL", dt, entry_price=True, peak_price=100.0, peak_date=dt)
+    rm1 = RiskManager(-0.05, -0.999)
+    assert check_position_stops("AAPL", pos1, 0.5, dt, -0.05, -0.999) is None
+    res1 = rm1.check_stops({"AAPL": pos1}, {"AAPL": 0.5}, dt)
+    assert res1.triggered_stops == []
+
+    # 2. None entry_price must isolate entry loss and still trigger trailing stop (no TypeError)
+    pos2 = PositionState("AAPL", dt, entry_price=None, peak_price=100.0, peak_date=dt)
+    rm2 = RiskManager(-0.05, -0.10)
+    sig2 = check_position_stops("AAPL", pos2, 80.0, dt, -0.05, -0.10)
+    res2 = rm2.check_stops({"AAPL": pos2}, {"AAPL": 80.0}, dt)
+    assert len(res2.triggered_stops) == 1
+    assert res2.triggered_stops[0].trigger_type == "trailing"
+    assert math.isnan(res2.triggered_stops[0].loss_from_entry_pct)
+    assert sig2 is not None and sig2.trigger_type == "trailing"
+
+    # 3. np.complex128 peak_price must be repaired safely (no TypeError), matching update_position_peaks
+    pos3 = PositionState("AAPL", dt, entry_price=100.0, peak_price=np.complex128(100), peak_date=dt)
+    rm3 = RiskManager()
+    upd3 = update_position_peaks({"AAPL": pos3}, {"AAPL": 90.0}, dt)
+    assert upd3["AAPL"].peak_price == 90.0
+    sig3 = check_position_stops("AAPL", upd3["AAPL"], 90.0, dt, -0.05, -0.10)
+    res3 = rm3.check_stops({"AAPL": pos3}, {"AAPL": 90.0}, dt)
+    assert sig3 is not None and sig3.trigger_type == "absolute"
+    assert len(res3.triggered_stops) == 1
+    assert res3.triggered_stops[0].trigger_type == "absolute"
+    assert res3.triggered_stops[0].peak_price == 90.0
+    assert res3.updated_positions["AAPL"].peak_price == 90.0
+
+    # 4. Mutated non-float/bool/None/complex thresholds on RiskManager are guarded safely
+    rm_mut = RiskManager(-0.05, -0.10)
+    rm_mut.absolute_threshold = True
+    rm_mut.trailing_threshold = None
+    pos_ok = rm_mut.create_position("MSFT", dt, 100.0)
+    res_mut = rm_mut.check_stops({"MSFT": pos_ok}, {"MSFT": 50.0}, dt)
+    assert res_mut.triggered_stops == []
+

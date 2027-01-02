@@ -468,10 +468,13 @@ class RiskManager:
         as_of_ts = _normalize_timestamp(as_of_date)
         cooldown_delta = timedelta(weeks=self.cooldown_weeks)
 
-        abs_thr = self.absolute_threshold
-        trail_thr = self.trailing_threshold
-        abs_ok = self.absolute_enabled and (-_INF < abs_thr < _INF)
-        trail_ok = self.trailing_enabled and (-_INF < trail_thr < _INF)
+        raw_abs = self.absolute_threshold
+        abs_thr = raw_abs if type(raw_abs) is float else _coerce_real_scalar(raw_abs)
+        abs_ok = self.absolute_enabled and abs_thr is not None and (-_INF < abs_thr < _INF)
+
+        raw_trail = self.trailing_threshold
+        trail_thr = raw_trail if type(raw_trail) is float else _coerce_real_scalar(raw_trail)
+        trail_ok = self.trailing_enabled and trail_thr is not None and (-_INF < trail_thr < _INF)
 
         triggered_stops: List[StopLossSignal] = []
         updated_positions: Dict[str, PositionState] = {}
@@ -541,9 +544,14 @@ class RiskManager:
                 continue
 
             # Update peak only on strictly positive finite prices
-            if price > 0.0 and (not (0.0 < peak < inf) or price > peak):
-                peak = price
-                peak_date = as_of_ts
+            if price > 0.0:
+                if type(peak) is float:
+                    if not (0.0 < peak < inf) or price > peak:
+                        peak = price
+                        peak_date = as_of_ts
+                elif not _is_valid_positive_price(peak) or price > peak:
+                    peak = price
+                    peak_date = as_of_ts
 
             if not (abs_ok or trail_ok):
                 updated_positions[symbol] = pos_cls(
@@ -551,8 +559,25 @@ class RiskManager:
                 )
                 continue
 
-            loss_from_entry = (price - entry) / entry if (0.0 < entry < inf) else nan
-            loss_from_peak = (price - peak) / peak if (0.0 < peak < inf) else nan
+            if type(entry) is float:
+                loss_from_entry = (price - entry) / entry if (0.0 < entry < inf) else nan
+            else:
+                entry_val = _coerce_real_scalar(entry)
+                if entry_val is not None and 0.0 < entry_val < inf:
+                    entry = entry_val
+                    loss_from_entry = (price - entry) / entry
+                else:
+                    loss_from_entry = nan
+
+            if type(peak) is float:
+                loss_from_peak = (price - peak) / peak if (0.0 < peak < inf) else nan
+            else:
+                peak_val = _coerce_real_scalar(peak)
+                if peak_val is not None and 0.0 < peak_val < inf:
+                    peak = peak_val
+                    loss_from_peak = (price - peak) / peak
+                else:
+                    loss_from_peak = nan
 
             if abs_ok and loss_from_entry <= abs_thr:
                 triggered_stops.append(
