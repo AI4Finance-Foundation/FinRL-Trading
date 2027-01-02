@@ -73,6 +73,8 @@ class UniverseManager:
     # ============================================================
 
     def _next_trade_date(self, date):
+        if pd.isna(date):
+            return None
         date = pd.Timestamp(date)
         pos = self.trading_calendar.searchsorted(date, side="right")
         if pos >= len(self.trading_calendar):
@@ -80,15 +82,27 @@ class UniverseManager:
         return self.trading_calendar[pos]
 
     def _build_universe(self, df):
+        empty_df = pd.DataFrame({
+            "date": pd.Series(dtype="datetime64[ns]"),
+            "tic_name": pd.Series(dtype="object"),
+            "in_universe": pd.Series(dtype="int64"),
+        })
+        if df.empty or self.trading_calendar.empty:
+            return empty_df
+
         df = df.copy()
         df["activate_date"] = df["trade_date"].apply(self._next_trade_date)
         df = df.dropna(subset=["activate_date"])
+        if df.empty:
+            return empty_df
 
         df = df.sort_values(["trade_date", "tic_name"])
         quarters = df.groupby("trade_date")
 
         trade_dates = sorted(df["trade_date"].unique())
         activate_dates = [self._next_trade_date(d) for d in trade_dates]
+        if not activate_dates:
+            return empty_df
 
         deactivate_map = {}
         for i in range(len(activate_dates)-1):
@@ -116,6 +130,9 @@ class UniverseManager:
                         "in_universe": 1
                     })
 
+        if not records:
+            return empty_df
+
         universe_df = (
             pd.DataFrame(records)
               .drop_duplicates(["date", "tic_name"])
@@ -142,7 +159,7 @@ class UniverseManager:
 
     def get_universe(self, date):
         date = pd.Timestamp(date)
-        return self.universe_map.get(date, set())
+        return self.universe_map.get(date, set()).copy()
 
     # ============================================================
     # Universe Logging (IN / OUT)
