@@ -417,3 +417,70 @@ def test_review_regressions_all_five_adaptive_rotation_engine_fixes():
     assert list(parsed_nat["AAPL"].values) == [100.0, 101.0]
     assert parsed_nat["AAPL"].index.notna().all()
 
+
+def test_lookup_price_tz_nat_and_dataframe_to_dict_stacked_panels():
+    """Verify _lookup_price_as_of preserves UTC normalization on NaT-containing tz/string indices and _dataframe_to_dict handles unequal/stacked panels."""
+    from src.strategies.adaptive_rotation.adaptive_rotation_engine import _lookup_price_as_of
+
+    engine = AdaptiveRotationEngine(_make_multi_group_config())
+    target = pd.Timestamp("2024-01-15")
+
+    # 1. tz-aware UTC DatetimeIndex with pd.NaT must not raise TypeError in _lookup_price_as_of
+    tz_nat_idx = pd.DatetimeIndex([pd.NaT, pd.Timestamp("2024-01-05", tz="UTC"), pd.Timestamp("2024-01-12", tz="UTC")])
+    tz_nat_ser = pd.Series([999.0, 100.0, 105.0], index=tz_nat_idx)
+    assert _lookup_price_as_of(tz_nat_ser, target) == pytest.approx(105.0)
+
+    # tz-aware ns resolution + NaT
+    tz_ns_nat_idx = tz_nat_idx.as_unit("ns")
+    assert _lookup_price_as_of(pd.Series([999.0, 100.0, 106.0], index=tz_ns_nat_idx), target) == pytest.approx(106.0)
+
+    # String index with None + NaT
+    str_nat_ser = pd.Series([999.0, 100.0, 107.0], index=[None, "2024-01-05", "2024-01-12"])
+    assert _lookup_price_as_of(str_nat_ser, target) == pytest.approx(107.0)
+
+    # 2. Stacked panel with equal block sizes hits fast path (shared DatetimeIndex, exact values)
+    dates = pd.date_range("2024-01-05", periods=4, freq="W-FRI")
+    stacked = pd.concat(
+        [
+            pd.DataFrame({"date": dates, "symbol": sym, "close": np.arange(4, dtype=float) + offset})
+            for offset, sym in enumerate(("AAPL", "MSFT", "NVDA"))
+        ],
+        ignore_index=True,
+    )
+    out_stacked = engine._dataframe_to_dict(stacked)
+    assert list(out_stacked.keys()) == ["AAPL", "MSFT", "NVDA"]
+    assert out_stacked["AAPL"].index is out_stacked["MSFT"].index
+    assert out_stacked["MSFT"].index is out_stacked["NVDA"].index
+    assert list(out_stacked["NVDA"].values) == [2.0, 3.0, 4.0, 5.0]
+
+    # 3. Unequal block sizes must fall back cleanly and never mix symbols or lose rows
+    unequal = pd.DataFrame(
+        {
+            "date": [pd.Timestamp("2024-01-05"), pd.Timestamp("2024-01-12"), pd.Timestamp("2024-01-19"),
+                     pd.Timestamp("2024-01-05"), pd.Timestamp("2024-01-12")],
+            "symbol": ["AAPL", "AAPL", "AAPL", "MSFT", "MSFT"],
+            "close": [10.0, 11.0, 12.0, 20.0, 21.0],
+        }
+    )
+    out_unequal = engine._dataframe_to_dict(unequal)
+    assert list(out_unequal["AAPL"].values) == [10.0, 11.0, 12.0]
+    assert list(out_unequal["MSFT"].values) == [20.0, 21.0]
+
+    # 4. Equal total rows divisible by n_groups (6 rows, 2 symbols) with ragged sizes (4 + 2) must not corrupt
+    ragged = pd.DataFrame(
+        {
+            "date": [
+                pd.Timestamp("2024-01-05"), pd.Timestamp("2024-01-12"),
+                pd.Timestamp("2024-01-19"), pd.Timestamp("2024-01-26"),
+                pd.Timestamp("2024-01-05"), pd.Timestamp("2024-01-05"),
+            ],
+            "symbol": ["AAPL", "AAPL", "AAPL", "AAPL", "MSFT", "MSFT"],
+            "close": [10.0, 11.0, 12.0, 13.0, 20.0, 25.0],
+        }
+    )
+    out_ragged = engine._dataframe_to_dict(ragged)
+    assert list(out_ragged["AAPL"].values) == [10.0, 11.0, 12.0, 13.0]
+    # Duplicate date keeps last for MSFT
+    assert list(out_ragged["MSFT"].values) == [25.0]
+
+

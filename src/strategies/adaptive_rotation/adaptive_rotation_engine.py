@@ -73,6 +73,9 @@ def _lookup_price_as_of(series: pd.Series, as_of_ts: pd.Timestamp) -> float:
         return float("nan")
 
     idx = _normalize_index_to_utc_naive(series.index)
+    if idx is not series.index:
+        series = series.copy(deep=False)
+        series.index = idx
     if idx.hasnans:
         valid = idx.notna()
         series = series[valid]
@@ -579,13 +582,19 @@ class AdaptiveRotationEngine:
 
         global_sorted_unique = date_idx.is_monotonic_increasing and date_idx.is_unique
 
-        # Fast path for stacked long-format panel DataFrames with shared sorted calendar
-        if date_idx.is_unique:
-            codes, uniques = pd.factorize(sym_arr, sort=False)
-            n_groups = len(uniques)
-            n_rows = len(date_idx)
-            if n_groups > 0 and bool((codes >= 0).all()) and n_rows % n_groups == 0:
-                n_bars = n_rows // n_groups
+        # Fast path for stacked long-format panel DataFrames with equal-sized sorted symbol blocks
+        codes, uniques = pd.factorize(sym_arr, sort=False)
+        n_groups = len(uniques)
+        n_rows = len(date_idx)
+        if n_groups > 0 and bool((codes >= 0).all()) and n_rows % n_groups == 0:
+            n_bars = n_rows // n_groups
+            if n_groups == 1 or np.array_equal(
+                codes.reshape(n_groups, n_bars),
+                np.broadcast_to(
+                    np.arange(n_groups, dtype=codes.dtype)[:, None],
+                    (n_groups, n_bars),
+                ),
+            ):
                 first_idx = date_idx[:n_bars]
                 if (
                     first_idx.is_monotonic_increasing
@@ -597,7 +606,6 @@ class AdaptiveRotationEngine:
                             np.broadcast_to(first_idx.asi8, (n_groups, n_bars)),
                         )
                     )
-                    and (n_groups == 1 or bool(np.all(codes[:-1] <= codes[1:])))
                 ):
                     prices_dict: Dict[str, pd.Series] = {}
                     for i, sym in enumerate(uniques):
