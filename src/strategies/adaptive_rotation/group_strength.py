@@ -23,6 +23,24 @@ from .utils.robust_stats import compute_information_ratio
 from .config_loader import AdaptiveRotationConfig
 
 
+_NUMERIC_DTYPES = frozenset(
+    np.dtype(t)
+    for t in (
+        "float64",
+        "float32",
+        "float16",
+        "int64",
+        "int32",
+        "int16",
+        "int8",
+        "uint64",
+        "uint32",
+        "uint16",
+        "uint8",
+    )
+)
+
+
 # ============================================================================
 # Data Classes
 # ============================================================================
@@ -57,6 +75,8 @@ class GroupStrengthResult:
 
     def get_top_n_groups(self, n: int) -> List[str]:
         """Get top N strongest groups"""
+        if n <= 0:
+            return []
         return self.ranked_groups[:n]
 
 
@@ -64,17 +84,24 @@ class GroupStrengthResult:
 # Internal Fast-Path Helpers (Zero-Copy Tail Extraction & Vectorized Math)
 # ============================================================================
 
-def _extract_1d_series(series: pd.Series) -> Tuple[np.ndarray, int, pd.Index]:
-    """Extract underlying 1D array view, length, and Index with minimal overhead."""
-    mgr = series._mgr
-    blocks = mgr.blocks
-    if len(blocks) == 1:
-        blk = blocks[0]
-        vals = blk.values
-        if type(vals) is np.ndarray and vals.ndim == 1:
-            return vals, vals.shape[0], mgr.axes[0]
-    vals = series.to_numpy(copy=False)
-    return vals, len(vals), series.index
+def _extract_tail_float64(
+    series: pd.Series,
+    start: int = 0,
+) -> Tuple[np.ndarray, int, pd.Index]:
+    """Extract tail slice as 1D float64 ndarray, full length, and Index safely."""
+    mgr = getattr(series, "_mgr", None)
+    if mgr is not None:
+        blocks = getattr(mgr, "blocks", None)
+        axes = getattr(mgr, "axes", None)
+        if blocks is not None and axes is not None and len(blocks) == 1:
+            vals = getattr(blocks[0], "values", None)
+            if type(vals) is np.ndarray and vals.ndim == 1 and vals.dtype in _NUMERIC_DTYPES:
+                sl = vals[start:]
+                if sl.dtype != np.float64:
+                    sl = sl.astype(np.float64, copy=False)
+                return sl, vals.shape[0], axes[0]
+    sl = series.iloc[start:].to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+    return sl, len(series), series.index
 
 
 def _prepare_index_fingerprint(
@@ -148,25 +175,30 @@ def _compute_benchmark_tail(
     lookback_periods: Optional[int],
 ) -> Tuple[np.ndarray, int, pd.Index, int, Optional[np.ndarray], Optional[Tuple[int, int, int]]]:
     """Extract benchmark tail returns over `lookback_periods` return bars."""
-    b_vals, b_len, b_full_idx = _extract_1d_series(benchmark_series)
-    if b_vals.dtype != np.float64:
-        b_vals = b_vals.astype(np.float64, copy=False)
-    if b_len < 2 or (lookback_periods is not None and lookback_periods <= 0):
-        return np.empty(0, dtype=np.float64), b_len, b_full_idx, 0, None, None
+    if lookback_periods is not None and lookback_periods <= 0:
+        return np.empty(0, dtype=np.float64), len(benchmark_series), benchmark_series.index, 0, None, None
+
+    b_idx = benchmark_series.index
+    if not b_idx.is_unique:
+        benchmark_series = benchmark_series[~b_idx.duplicated(keep="last")]
+
+    b_len = len(benchmark_series)
+    if b_len < 2:
+        return np.empty(0, dtype=np.float64), b_len, benchmark_series.index, 0, None, None
 
     if lookback_periods is not None:
         b_take = lookback_periods + 1
         b_start = b_len - b_take if b_len > b_take else 0
-        b_arr = b_vals[b_start:]
-        bench_ret = _pct_returns_1d(b_arr)
-        if len(bench_ret) > lookback_periods:
-            bench_ret = bench_ret[-lookback_periods:]
-            b_trim = b_len - lookback_periods
-        else:
-            b_trim = b_start + 1
     else:
-        b_trim = 1
-        bench_ret = _pct_returns_1d(b_vals)
+        b_start = 0
+
+    b_arr, _, b_full_idx = _extract_tail_float64(benchmark_series, b_start)
+    bench_ret = _pct_returns_1d(b_arr)
+    if lookback_periods is not None and len(bench_ret) > lookback_periods:
+        bench_ret = bench_ret[-lookback_periods:]
+        b_trim = b_len - lookback_periods
+    else:
+        b_trim = b_start + 1
 
     b_tail_asi8, b_tail_range = _prepare_index_fingerprint(b_full_idx, b_trim)
     return bench_ret, b_len, b_full_idx, b_trim, b_tail_asi8, b_tail_range
@@ -202,12 +234,14 @@ def _evaluate_group_from_arrays(
 
     np_ndarray = np.ndarray
     np_float64 = np.float64
+    numeric_dtypes = _NUMERIC_DTYPES
     np_divide = np.divide
     np_isfinite = np.isfinite
     array_equal = np.array_equal
     errstate = np.errstate
 
     unique_symbols = group_symbols if len(group_symbols) <= 1 else list(dict.fromkeys(group_symbols))
+    b_idx_unique = b_full_idx.is_unique
 
     row_idx = 0
     fallback_items = None
@@ -215,35 +249,51 @@ def _evaluate_group_from_arrays(
         s = prices.get(sym)
         if s is None:
             continue
-        mgr = s._mgr
-        blocks = mgr.blocks
-        if len(blocks) == 1:
-            blk = blocks[0]
-            vals = blk.values
-            if type(vals) is np_ndarray and vals.ndim == 1:
-                slen = vals.shape[0]
-                s_idx = mgr.axes[0]
-            else:
-                vals = s.to_numpy(copy=False)
-                slen = len(vals)
-                s_idx = s.index
-        else:
-            vals = s.to_numpy(copy=False)
-            slen = len(vals)
+        mgr = getattr(s, "_mgr", None)
+        s_idx: Optional[pd.Index] = None
+        slen = 0
+        vals_1d: Optional[np.ndarray] = None
+        if mgr is not None:
+            blocks = getattr(mgr, "blocks", None)
+            axes = getattr(mgr, "axes", None)
+            if blocks is not None and axes is not None and len(blocks) == 1:
+                raw_vals = getattr(blocks[0], "values", None)
+                if type(raw_vals) is np_ndarray and raw_vals.ndim == 1 and raw_vals.dtype in numeric_dtypes:
+                    vals_1d = raw_vals
+                    slen = raw_vals.shape[0]
+                    s_idx = axes[0]
+        if vals_1d is None:
             s_idx = s.index
+            slen = len(s)
 
         if slen < 2:
             continue
+        if s_idx is b_full_idx:
+            if not b_idx_unique:
+                s = s[~s_idx.duplicated(keep="last")]
+                s_idx = s.index
+                slen = len(s)
+                vals_1d = None
+                if slen < 2:
+                    continue
+        elif not s_idx.is_unique:
+            s = s[~s_idx.duplicated(keep="last")]
+            s_idx = s.index
+            slen = len(s)
+            vals_1d = None
+            if slen < 2:
+                continue
 
         if lookback_periods is not None:
             s_start = slen - b_take if slen > b_take else 0
         else:
             s_start = 0
 
-        if vals.dtype == np_float64:
-            arr = vals[s_start:]
+        if vals_1d is not None:
+            sl = vals_1d[s_start:]
+            arr = sl if sl.dtype == np_float64 else sl.astype(np_float64, copy=False)
         else:
-            arr = vals[s_start:].astype(np_float64, copy=False)
+            arr = s.iloc[s_start:].to_numpy(dtype=np_float64, na_value=np.nan, copy=False)
 
         aligned = False
         if s_idx is b_full_idx and slen == b_len:
@@ -259,12 +309,6 @@ def _evaluate_group_from_arrays(
                         and s_idx.stop == b_tail_range[1]
                         and s_idx.step == b_tail_range[2]
                     )
-            elif slen == b_len and b_tail_range is not None:
-                aligned = (
-                    s_idx.start == b_tail_range[0]
-                    and s_idx.stop == b_tail_range[1]
-                    and s_idx.step == b_tail_range[2]
-                )
 
         if aligned and len(arr) == n_b + 1:
             prices_buf[row_idx] = arr
@@ -296,7 +340,7 @@ def _evaluate_group_from_arrays(
 
         if np_isfinite(sub).all():
             ex_v = sub.mean(axis=0)
-            if n_b < min_valid:
+            if n_b == 0 or n_b < min_valid:
                 return None, None, None, n_b, GroupStrengthMetrics(
                     group_name=group_name,
                     excess_return=0.0,
@@ -318,7 +362,7 @@ def _evaluate_group_from_arrays(
                 totals = np.where(np_isfinite(sub[:, valid_mask]), sub[:, valid_mask], 0.0).sum(axis=0)
                 excess[valid_mask] = totals / valid_counts[valid_mask]
         n_valid = int(valid_mask.sum())
-        if n_valid < min_valid:
+        if n_valid == 0 or n_valid < min_valid:
             return None, None, None, n_valid, GroupStrengthMetrics(
                 group_name=group_name,
                 excess_return=0.0,
@@ -353,6 +397,14 @@ def _evaluate_group_from_arrays(
             ).mean(axis=1)
         if lookback_periods is not None:
             g_ser = g_ser.tail(lookback_periods)
+        if (lookback_periods is not None and len(g_ser) < lookback_periods) or g_ser.isna().all():
+            return None, None, None, len(g_ser), GroupStrengthMetrics(
+                group_name=group_name,
+                excess_return=0.0,
+                information_ratio=0.0,
+                is_valid=False,
+                lookback_periods=len(g_ser),
+            )
         b_ser = pd.Series(bench_ret, index=bench_ret_idx, dtype=np.float64)
         common = g_ser.index.intersection(b_ser.index)
         if len(common) == 0:
@@ -363,12 +415,12 @@ def _evaluate_group_from_arrays(
                 is_valid=False,
                 lookback_periods=0,
             )
-        g_c = g_ser.loc[common].to_numpy(dtype=np.float64, copy=False)
-        b_c = b_ser.loc[common].to_numpy(dtype=np.float64, copy=False)
+        g_c = g_ser.loc[common].to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+        b_c = b_ser.loc[common].to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
         ex_c = g_c - b_c
         valid_mask = np_isfinite(ex_c)
         n_valid = int(valid_mask.sum())
-        if n_valid < min_valid:
+        if n_valid == 0 or n_valid < min_valid:
             return None, None, None, n_valid, GroupStrengthMetrics(
                 group_name=group_name,
                 excess_return=0.0,
@@ -429,24 +481,32 @@ def compute_group_returns(
     if not present:
         return pd.Series(dtype=float)
 
-    # Fast path when all series share the same index
-    ref_vals, ref_len, ref_idx = _extract_1d_series(present[0])
-    all_same_idx = ref_len >= 2
-    series_tuples = [(ref_vals, ref_len)]
+    # Fast path when all series share the same unique index
+    first = present[0]
+    ref_len = len(first)
+    ref_idx = first.index
+    all_same_idx = ref_len >= 2 and ref_idx.is_unique
+    present_meta = [(first, ref_len, ref_idx)]
 
     if all_same_idx:
         ref_is_dt = isinstance(ref_idx, (pd.DatetimeIndex, pd.TimedeltaIndex))
         for s in present[1:]:
-            vals, slen, s_idx = _extract_1d_series(s)
-            if slen != ref_len or s_idx is ref_idx:
-                if slen != ref_len:
-                    all_same_idx = False
-                    break
-            elif not (ref_is_dt and type(s_idx) is type(ref_idx) and s_idx.dtype == ref_idx.dtype and np.array_equal(s_idx.asi8, ref_idx.asi8)):
-                if not s_idx.equals(ref_idx):
-                    all_same_idx = False
-                    break
-            series_tuples.append((vals, slen))
+            slen = len(s)
+            s_idx = s.index
+            if slen != ref_len or not s_idx.is_unique:
+                all_same_idx = False
+                break
+            if s_idx is not ref_idx:
+                if not (
+                    ref_is_dt
+                    and type(s_idx) is type(ref_idx)
+                    and s_idx.dtype == ref_idx.dtype
+                    and np.array_equal(s_idx.asi8, ref_idx.asi8)
+                ):
+                    if not s_idx.equals(ref_idx):
+                        all_same_idx = False
+                        break
+            present_meta.append((s, slen, s_idx))
 
     if all_same_idx:
         if lookback_periods is not None:
@@ -455,16 +515,14 @@ def compute_group_returns(
         else:
             start = 0
         n_ret = (ref_len - start) - 1
-        n_syms = len(series_tuples)
+        n_syms = len(present_meta)
         if n_ret <= 0:
             return pd.Series(dtype=float)
 
         p_mat = np.empty((n_syms, n_ret + 1), dtype=np.float64)
-        for i, (vals, _) in enumerate(series_tuples):
-            sl = vals[start:]
-            if sl.dtype != np.float64:
-                sl = sl.astype(np.float64, copy=False)
-            p_mat[i] = sl
+        for i, (s, _, _) in enumerate(present_meta):
+            arr, _, _ = _extract_tail_float64(s, start)
+            p_mat[i] = arr
 
         ret_mat = np.empty((n_syms, n_ret), dtype=np.float64)
         with np.errstate(divide="ignore", invalid="ignore"):
@@ -484,20 +542,31 @@ def compute_group_returns(
 
         return pd.Series(group_ret, index=ref_idx[start + 1:], dtype=np.float64)
 
-    # General path: mixed indices across symbols (slice tail(L+1) per symbol, then trim to tail(L))
+    # General path: mixed or non-unique indices (deduplicate, compute pct_change, drop leading bar)
     returns_dict = {}
     for sym in unique_symbols:
         if sym not in prices:
             continue
         series = prices[sym]
+        if not series.index.is_unique:
+            series = series[~series.index.duplicated(keep="last")]
+        if len(series) < 2:
+            continue
         if lookback_periods is not None:
             sub = series.iloc[-(lookback_periods + 1):]
             ret = sub.pct_change(fill_method=None).iloc[1:]
         else:
-            ret = series.pct_change(fill_method=None)
-        if len(ret) > 0 and not np.isfinite(ret.to_numpy(copy=False)).all():
-            ret = ret.replace([np.inf, -np.inf], np.nan)
-        returns_dict[sym] = ret
+            ret = series.pct_change(fill_method=None).iloc[1:]
+        if len(ret) > 0:
+            ret_np = ret.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+            if not np.isfinite(ret_np).all():
+                ret_np = np.where(np.isfinite(ret_np), ret_np, np.nan)
+            returns_dict[sym] = pd.Series(ret_np, index=ret.index, dtype=np.float64)
+        else:
+            returns_dict[sym] = pd.Series(dtype=np.float64)
+
+    if not returns_dict:
+        return pd.Series(dtype=float)
 
     returns_df = pd.DataFrame(returns_dict)
     group_returns = returns_df.mean(axis=1)
@@ -803,7 +872,7 @@ def analyze_group_strength(
             benchmark_series, lookback_periods
         )
         n_b = len(bench_ret)
-        if n_b < lookback_periods:
+        if n_b == 0 or n_b < lookback_periods:
             for group_name in config.asset_groups:
                 group_metrics[group_name] = GroupStrengthMetrics(
                     group_name=group_name,

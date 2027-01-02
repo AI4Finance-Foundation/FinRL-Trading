@@ -25,7 +25,10 @@ def _reference_group_strength(prices, group_name, group_symbols, benchmark_symbo
     rets_dict = {}
     for sym in dict.fromkeys(group_symbols):
         if sym in prices:
-            r = prices[sym].pct_change(fill_method=None).replace([np.inf, -np.inf], np.nan)
+            s = prices[sym]
+            if not s.index.is_unique:
+                s = s[~s.index.duplicated(keep="last")]
+            r = s.pct_change(fill_method=None).iloc[1:].replace([np.inf, -np.inf], np.nan)
             rets_dict[sym] = r
     if not rets_dict:
         return GroupStrengthMetrics(group_name, 0.0, 0.0, False, lookback_periods=0)
@@ -34,7 +37,7 @@ def _reference_group_strength(prices, group_name, group_symbols, benchmark_symbo
     if lookback_periods is not None:
         group_returns = group_returns.tail(lookback_periods)
 
-    if len(group_returns) < lookback_periods or group_returns.isna().all():
+    if (lookback_periods is not None and len(group_returns) < lookback_periods) or group_returns.isna().all():
         return GroupStrengthMetrics(
             group_name=group_name,
             excess_return=0.0,
@@ -43,7 +46,10 @@ def _reference_group_strength(prices, group_name, group_symbols, benchmark_symbo
             lookback_periods=len(group_returns),
         )
 
-    bench_returns = prices[benchmark_symbol].pct_change(fill_method=None).replace([np.inf, -np.inf], np.nan)
+    b_ser = prices[benchmark_symbol]
+    if not b_ser.index.is_unique:
+        b_ser = b_ser[~b_ser.index.duplicated(keep="last")]
+    bench_returns = b_ser.pct_change(fill_method=None).iloc[1:].replace([np.inf, -np.inf], np.nan)
     if lookback_periods is not None:
         bench_returns = bench_returns.tail(lookback_periods)
 
@@ -309,3 +315,243 @@ def test_dataframe_column_series_and_edge_lookbacks():
     m13 = compute_group_strength(p13, "g", ["AAPL", "MSFT"], "QQQ", lookback_periods=12)
     assert m13.is_valid is True
     assert m13.lookback_periods == 12
+
+
+def test_compute_group_returns_none_invariant_mixed_short_and_single_bar():
+    """compute_group_returns(..., L) == compute_group_returns(..., None).tail(L) for all index layouts."""
+    dates = pd.bdate_range("2024-01-02", periods=15)
+    rng = np.random.default_rng(55)
+
+    # Mixed indices with total unique dates <= lookback_periods (8 + 5 = 13, disjoint -> 11 returns <= 12)
+    a_vals = 100.0 * np.exp(np.cumsum(rng.normal(0.001, 0.01, 8)))
+    b_vals = 200.0 * np.exp(np.cumsum(rng.normal(-0.001, 0.01, 5)))
+    mixed_short = {
+        "A": pd.Series(a_vals, index=dates[:8]),
+        "B": pd.Series(b_vals, index=dates[10:15]),
+    }
+    full_mixed = compute_group_returns(mixed_short, ["A", "B"], lookback_periods=None)
+    win_mixed = compute_group_returns(mixed_short, ["A", "B"], lookback_periods=12)
+    assert len(full_mixed) == 11
+    assert full_mixed.notna().all()
+    pd.testing.assert_series_equal(win_mixed, full_mixed.tail(12))
+
+    # Shared index with len <= lookback_periods
+    shared_short = {
+        "A": pd.Series(a_vals, index=dates[:8]),
+        "B": pd.Series(100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.01, 8))), index=dates[:8]),
+    }
+    full_shared = compute_group_returns(shared_short, ["A", "B"], lookback_periods=None)
+    win_shared = compute_group_returns(shared_short, ["A", "B"], lookback_periods=12)
+    assert len(full_shared) == 7
+    pd.testing.assert_series_equal(win_shared, full_shared.tail(12))
+
+    # Single-bar input must return empty float Series (never a 1-element [NaN] Series)
+    one_bar = {"A": pd.Series([100.0], index=dates[:1])}
+    full_1 = compute_group_returns(one_bar, ["A"], lookback_periods=None)
+    win_1 = compute_group_returns(one_bar, ["A"], lookback_periods=12)
+    assert len(full_1) == 0
+    assert len(win_1) == 0
+    pd.testing.assert_series_equal(win_1, full_1.tail(12))
+
+
+def test_duplicate_timestamps_do_not_crash_and_deduplicate_consistently():
+    """Duplicate timestamps work cleanly across compute_group_returns, compute_group_strength, and analyze_group_strength."""
+    dates = pd.bdate_range("2024-01-02", periods=20)
+    rng = np.random.default_rng(88)
+
+    qqq_vals = 100.0 * np.exp(np.cumsum(rng.normal(0.0005, 0.01, 20)))
+    a_vals = 100.0 * np.exp(np.cumsum(rng.normal(0.002, 0.015, 20)))
+    b_vals = 100.0 * np.exp(np.cumsum(rng.normal(0.001, 0.015, 20)))
+
+    # Insert duplicate timestamps inside the trailing window (including repeated identical price quotes)
+    dup_sym_idx = pd.DatetimeIndex(
+        list(dates[:12])
+        + [dates[12], dates[12], dates[13], dates[14], dates[15], dates[16], dates[17], dates[18], dates[19]]
+    )
+    a_dup_vals = np.insert(a_vals, 13, a_vals[12])  # repeated quote at dates[12] -> len 21
+    assert len(a_dup_vals) == len(dup_sym_idx)
+
+    b_dup_idx = pd.DatetimeIndex(
+        list(dates[:12])
+        + [dates[12], dates[13], dates[13], dates[14], dates[15], dates[16], dates[16], dates[17], dates[18], dates[19]]
+    )
+    b_dup_vals = np.insert(b_vals, 14, b_vals[13])  # repeated quote at dates[13]
+    b_dup_vals = np.insert(b_dup_vals, 18, b_vals[16])  # repeated quote at dates[16] -> len 22
+    assert len(b_dup_vals) == len(b_dup_idx)
+
+    # 1) Shared non-unique index across benchmark and constituents (2 duplicate dates in trailing window)
+    shared_dup_idx = pd.DatetimeIndex(
+        list(dates[:15]) + [dates[15], dates[16], dates[17], dates[17], dates[18], dates[18], dates[19]]
+    )
+    qqq_s = np.insert(np.insert(qqq_vals, 18, qqq_vals[17]), 20, qqq_vals[18])  # len 22
+    a_s = np.insert(np.insert(a_vals, 18, a_vals[17]), 20, a_vals[18])
+    b_s = np.insert(np.insert(b_vals, 18, b_vals[17]), 20, b_vals[18])
+    prices_shared_dup = {
+        "QQQ": pd.Series(qqq_s, index=shared_dup_idx),
+        "A": pd.Series(a_s, index=shared_dup_idx),
+        "B": pd.Series(b_s, index=shared_dup_idx),
+    }
+    ret_full = compute_group_returns(prices_shared_dup, ["A", "B"], lookback_periods=None)
+    ret_win = compute_group_returns(prices_shared_dup, ["A", "B"], lookback_periods=12)
+    assert ret_full.index.is_unique
+    assert len(ret_full) == 19
+    pd.testing.assert_series_equal(ret_win, ret_full.tail(12))
+
+    m_shared = compute_group_strength(prices_shared_dup, "g", ["A", "B"], "QQQ", lookback_periods=12)
+    ref_shared = _reference_group_strength(prices_shared_dup, "g", ["A", "B"], "QQQ", lookback_periods=12)
+    assert m_shared.is_valid is True
+    assert m_shared.lookback_periods == 12
+    assert m_shared.information_ratio == pytest.approx(ref_shared.information_ratio, rel=1e-12, abs=1e-12)
+    assert m_shared.excess_return == pytest.approx(ref_shared.excess_return, rel=1e-12, abs=1e-12)
+
+    # 2) >= 2 symbols hitting fallback path with duplicate timestamps + unique benchmark (and vice versa)
+    prices_mixed_dup = {
+        "QQQ": pd.Series(qqq_vals, index=dates),
+        "A": pd.Series(a_dup_vals, index=dup_sym_idx),
+        "B": pd.Series(b_dup_vals, index=b_dup_idx),
+    }
+    ret_m_full = compute_group_returns(prices_mixed_dup, ["A", "B"], lookback_periods=None)
+    ret_m_win = compute_group_returns(prices_mixed_dup, ["A", "B"], lookback_periods=12)
+    assert ret_m_full.index.is_unique
+    pd.testing.assert_series_equal(ret_m_win, ret_m_full.tail(12))
+
+    m_mixed = compute_group_strength(prices_mixed_dup, "g", ["A", "B"], "QQQ", lookback_periods=12)
+    ref_mixed = _reference_group_strength(prices_mixed_dup, "g", ["A", "B"], "QQQ", lookback_periods=12)
+    assert m_mixed.is_valid is True
+    assert m_mixed.lookback_periods == 12
+    assert m_mixed.information_ratio == pytest.approx(ref_mixed.information_ratio, rel=1e-12, abs=1e-12)
+    assert m_mixed.excess_return == pytest.approx(ref_mixed.excess_return, rel=1e-12, abs=1e-12)
+
+    # Duplicate timestamps in benchmark with unique constituents
+    bench_dup = pd.Series(qqq_s, index=shared_dup_idx)
+    prices_bench_dup = {
+        "QQQ": bench_dup,
+        "A": pd.Series(a_vals, index=dates),
+        "B": pd.Series(b_vals, index=dates),
+    }
+    m_bdup = compute_group_strength(prices_bench_dup, "g", ["A", "B"], "QQQ", lookback_periods=12)
+    ref_bdup = _reference_group_strength(prices_bench_dup, "g", ["A", "B"], "QQQ", lookback_periods=12)
+    assert m_bdup.is_valid is True
+    assert m_bdup.information_ratio == pytest.approx(ref_bdup.information_ratio, rel=1e-12, abs=1e-12)
+    assert m_bdup.excess_return == pytest.approx(ref_bdup.excess_return, rel=1e-12, abs=1e-12)
+
+    # End-to-end analyze_group_strength with duplicate timestamps
+    config = SimpleNamespace(
+        benchmark=SimpleNamespace(excess_return_benchmark="QQQ"),
+        group_strength=SimpleNamespace(lookback_weeks=12, metric="risk_adjusted_return", trend_filter=True),
+        portfolio=SimpleNamespace(max_active_groups=2),
+        ranking=SimpleNamespace(robust=True),
+        asset_groups={
+            "g1": SimpleNamespace(symbols=["A", "B"]),
+            "g2": SimpleNamespace(symbols=["A"]),
+        },
+    )
+    res = analyze_group_strength(prices_mixed_dup, config, dates[-1])
+    assert res.groups["g1"].is_valid is True
+    assert res.groups["g2"].is_valid is True
+    assert res.groups["g1"].information_ratio == pytest.approx(ref_mixed.information_ratio, rel=1e-12, abs=1e-12)
+
+
+def test_minimum_length_validity_boundary_group_shorter_than_lookback():
+    """20-bar benchmark + 11-bar group (10 returns >= 9.6 but < 12) must be invalid, matching reference."""
+    dates = pd.bdate_range("2024-01-02", periods=20)
+    rng = np.random.default_rng(101)
+    qqq = pd.Series(100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.01, 20))), index=dates)
+
+    # 11 price bars -> 10 returns (< lookback_periods=12, even though 10 >= 12 * 0.8 = 9.6)
+    short_grp = {
+        "A": pd.Series(100.0 * np.exp(np.cumsum(rng.normal(0.002, 0.012, 11))), index=dates[-11:]),
+        "B": pd.Series(100.0 * np.exp(np.cumsum(rng.normal(0.001, 0.012, 11))), index=dates[-11:]),
+        "QQQ": qqq,
+    }
+    m_short = compute_group_strength(short_grp, "g", ["A", "B"], "QQQ", lookback_periods=12)
+    ref_short = _reference_group_strength(short_grp, "g", ["A", "B"], "QQQ", lookback_periods=12)
+    assert ref_short.is_valid is False
+    assert m_short.is_valid is False
+    assert m_short.lookback_periods == 10
+
+    # Same boundary through analyze_group_strength
+    config = SimpleNamespace(
+        benchmark=SimpleNamespace(excess_return_benchmark="QQQ"),
+        group_strength=SimpleNamespace(lookback_weeks=12, metric="risk_adjusted_return", trend_filter=True),
+        portfolio=SimpleNamespace(max_active_groups=2),
+        ranking=SimpleNamespace(robust=True),
+        asset_groups={"short_g": SimpleNamespace(symbols=["A", "B"])},
+    )
+    res = analyze_group_strength(short_grp, config, dates[-1])
+    assert res.groups["short_g"].is_valid is False
+    assert res.groups["short_g"].lookback_periods == 10
+    assert res.active_groups == []
+
+    # 13 price bars -> 12 returns (== lookback_periods) is valid
+    exact_grp = {
+        "A": pd.Series(100.0 * np.exp(np.cumsum(rng.normal(0.002, 0.012, 13))), index=dates[-13:]),
+        "B": pd.Series(100.0 * np.exp(np.cumsum(rng.normal(0.001, 0.012, 13))), index=dates[-13:]),
+        "QQQ": qqq,
+    }
+    m_exact = compute_group_strength(exact_grp, "g", ["A", "B"], "QQQ", lookback_periods=12)
+    ref_exact = _reference_group_strength(exact_grp, "g", ["A", "B"], "QQQ", lookback_periods=12)
+    assert m_exact.is_valid is True
+    assert ref_exact.is_valid is True
+    assert m_exact.lookback_periods == 12
+    assert m_exact.information_ratio == pytest.approx(ref_exact.information_ratio, rel=1e-12, abs=1e-12)
+
+    # lookback_periods=None with all-NaN group or 1-bar benchmark must be invalid
+    nan_grp = {"A": pd.Series([np.nan] * 20, index=dates), "QQQ": qqq}
+    assert compute_group_strength(nan_grp, "g", ["A"], "QQQ", lookback_periods=None).is_valid is False
+    one_bar_bench = {"A": qqq, "QQQ": qqq.iloc[:1]}
+    assert compute_group_strength(one_bar_bench, "g", ["A"], "QQQ", lookback_periods=None).is_valid is False
+
+
+def test_get_top_n_groups_non_positive_and_nullable_dtypes():
+    """get_top_n_groups guards n<=0, and nullable Float64/Int64 Series with pd.NA work cleanly."""
+    from src.strategies.adaptive_rotation.group_strength import GroupStrengthResult
+
+    res_obj = GroupStrengthResult(
+        groups={},
+        ranked_groups=["g1", "g2", "g3"],
+        active_groups=["g1"],
+        as_of_date=pd.Timestamp("2024-02-01"),
+        benchmark_symbol="QQQ",
+    )
+    assert res_obj.get_top_n_groups(0) == []
+    assert res_obj.get_top_n_groups(-1) == []
+    assert res_obj.get_top_n_groups(-5) == []
+    assert res_obj.get_top_n_groups(2) == ["g1", "g2"]
+
+    dates = pd.bdate_range("2024-01-02", periods=20)
+    qqq = pd.Series(np.linspace(100.0, 120.0, 20), index=dates, dtype="Float64")
+    qqq.iloc[-5] = pd.NA
+    a_na = pd.Series(np.arange(100, 120), index=dates, dtype="Int64")
+    a_na.iloc[-3] = pd.NA
+    b_na = pd.Series(np.linspace(50.0, 65.0, 19), index=dates[:-1], dtype="Float64")
+    b_na.iloc[-4] = pd.NA
+
+    qqq_f = pd.Series(qqq.to_numpy(dtype=np.float64, na_value=np.nan, copy=False), index=dates)
+    a_f = pd.Series(a_na.to_numpy(dtype=np.float64, na_value=np.nan, copy=False), index=dates)
+    b_f = pd.Series(b_na.to_numpy(dtype=np.float64, na_value=np.nan, copy=False), index=dates[:-1])
+
+    # Aligned fast path with nullable Float64 / Int64 containing pd.NA
+    ret_na = compute_group_returns({"QQQ": qqq, "A": a_na}, ["QQQ", "A"], lookback_periods=12)
+    ret_f = compute_group_returns({"QQQ": qqq_f, "A": a_f}, ["QQQ", "A"], lookback_periods=12)
+    pd.testing.assert_series_equal(ret_na, ret_f)
+
+    m_na = compute_group_strength({"QQQ": qqq, "A": a_na}, "g", ["A"], "QQQ", lookback_periods=12)
+    m_f = compute_group_strength({"QQQ": qqq_f, "A": a_f}, "g", ["A"], "QQQ", lookback_periods=12)
+    assert m_na.is_valid == m_f.is_valid
+    assert m_na.lookback_periods == m_f.lookback_periods
+    assert m_na.information_ratio == pytest.approx(m_f.information_ratio, rel=1e-12, abs=1e-12)
+    assert m_na.excess_return == pytest.approx(m_f.excess_return, rel=1e-12, abs=1e-12)
+
+    # Mixed-index fallback path with nullable Float64 / Int64 containing pd.NA
+    ret_mis_na = compute_group_returns({"QQQ": qqq, "A": a_na, "B": b_na}, ["A", "B"], lookback_periods=12)
+    ret_mis_f = compute_group_returns({"QQQ": qqq_f, "A": a_f, "B": b_f}, ["A", "B"], lookback_periods=12)
+    pd.testing.assert_series_equal(ret_mis_na, ret_mis_f)
+
+    m_mis_na = compute_group_strength({"QQQ": qqq, "A": a_na, "B": b_na}, "g", ["A", "B"], "QQQ", lookback_periods=12)
+    m_mis_f = compute_group_strength({"QQQ": qqq_f, "A": a_f, "B": b_f}, "g", ["A", "B"], "QQQ", lookback_periods=12)
+    assert m_mis_na.is_valid == m_mis_f.is_valid
+    assert m_mis_na.lookback_periods == m_mis_f.lookback_periods
+    assert m_mis_na.information_ratio == pytest.approx(m_mis_f.information_ratio, rel=1e-12, abs=1e-12)
+    assert m_mis_na.excess_return == pytest.approx(m_mis_f.excess_return, rel=1e-12, abs=1e-12)
+
