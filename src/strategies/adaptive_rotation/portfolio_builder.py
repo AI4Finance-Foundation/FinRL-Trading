@@ -33,6 +33,7 @@ from .market_regime import MarketRegimeResult
 
 
 _INF = math.inf
+_REAL_SCALARS = (int, float, np.floating, np.integer)
 _VALID_SCHEMES = frozenset(("equal", "inverse_vol", "inverse_volatility", "risk_parity"))
 _TOL = 1e-12
 
@@ -47,7 +48,7 @@ def _validate_unit_budget(budget: float, name: str = "budget") -> float:
         if 0.0 <= budget <= 1.0:
             return budget
         raise ValueError(f"{name} must be in [0, 1], got {budget!r}")
-    if isinstance(budget, bool) or not isinstance(budget, (int, float, np.number)):
+    if isinstance(budget, bool) or not isinstance(budget, _REAL_SCALARS):
         raise ValueError(f"{name} must be a finite number in [0, 1], got {budget!r}")
     val = float(budget)
     if not (0.0 <= val <= 1.0):
@@ -61,7 +62,7 @@ def _validate_non_negative_budget(budget: float, name: str = "budget") -> float:
         if 0.0 <= budget < _INF:
             return budget
         raise ValueError(f"{name} must be finite and >= 0, got {budget!r}")
-    if isinstance(budget, bool) or not isinstance(budget, (int, float, np.number)):
+    if isinstance(budget, bool) or not isinstance(budget, _REAL_SCALARS):
         raise ValueError(f"{name} must be a finite non-negative number, got {budget!r}")
     val = float(budget)
     if not (0.0 <= val < _INF):
@@ -77,7 +78,7 @@ def _validate_positive_cap(cap: Optional[float], name: str) -> Optional[float]:
         if 0.0 < cap < _INF:
             return cap
         raise ValueError(f"{name} must be finite and > 0, got {cap!r}")
-    if isinstance(cap, bool) or not isinstance(cap, (int, float, np.number)):
+    if isinstance(cap, bool) or not isinstance(cap, _REAL_SCALARS):
         raise ValueError(f"{name} must be a finite number > 0, got {cap!r}")
     val = float(cap)
     if not (0.0 < val < _INF):
@@ -523,7 +524,7 @@ def apply_exception_multiplier(
         if not (0.0 <= multiplier < _INF):
             raise ValueError(f"multiplier must be finite and >= 0, got {multiplier!r}")
         mult = multiplier
-    elif isinstance(multiplier, bool) or not isinstance(multiplier, (int, float, np.number)):
+    elif isinstance(multiplier, bool) or not isinstance(multiplier, _REAL_SCALARS):
         raise ValueError(f"multiplier must be a finite number >= 0, got {multiplier!r}")
     else:
         mult = float(multiplier)
@@ -541,7 +542,7 @@ def apply_exception_multiplier(
             if not (0.0 <= w < inf):
                 all_clean = False
                 break
-        elif isinstance(w, bool) or not isinstance(w, (int, float, np.number)) or not (0.0 <= float(w) < inf):
+        elif isinstance(w, bool) or not isinstance(w, _REAL_SCALARS) or not (0.0 <= float(w) < inf):
             all_clean = False
             break
 
@@ -564,7 +565,7 @@ def apply_exception_multiplier(
     orig_total = 0.0
     new_total = 0.0
     for sym, w in weights.items():
-        fw = float(w) if (not isinstance(w, bool) and isinstance(w, (int, float, np.number))) else 0.0
+        fw = float(w) if (not isinstance(w, bool) and isinstance(w, _REAL_SCALARS)) else 0.0
         if not (0.0 <= fw < inf):
             fw = 0.0
         orig_total += fw
@@ -610,7 +611,7 @@ def normalize_weights(
             else:
                 all_clean = False
                 break
-        elif isinstance(w, bool) or not isinstance(w, (int, float, np.number)):
+        elif isinstance(w, bool) or not isinstance(w, _REAL_SCALARS):
             all_clean = False
             break
         else:
@@ -630,7 +631,7 @@ def normalize_weights(
     clean: Dict[str, float] = {}
     total = 0.0
     for sym, w in weights.items():
-        fw = float(w) if (not isinstance(w, bool) and isinstance(w, (int, float, np.number))) else 0.0
+        fw = float(w) if (not isinstance(w, bool) and isinstance(w, _REAL_SCALARS)) else 0.0
         if not (0.0 <= fw < inf):
             fw = 0.0
         clean[sym] = fw
@@ -753,7 +754,7 @@ def build_portfolio_weights(
             )
         exc_mult = exception_weight_multiplier
     elif isinstance(exception_weight_multiplier, bool) or not isinstance(
-        exception_weight_multiplier, (int, float, np.number)
+        exception_weight_multiplier, _REAL_SCALARS
     ):
         raise ValueError(
             f"exception_weight_multiplier must be finite and >= 0, got {exception_weight_multiplier!r}"
@@ -1129,7 +1130,7 @@ class PortfolioBuilder:
             if (
                 regime_cap is not None
                 and not isinstance(regime_cap, bool)
-                and isinstance(regime_cap, (int, float, np.number))
+                and isinstance(regime_cap, _REAL_SCALARS)
                 and 0.0 < float(regime_cap) < _INF
             ):
                 effective_group_cap = float(regime_cap)

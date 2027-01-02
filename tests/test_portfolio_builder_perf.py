@@ -300,6 +300,30 @@ def test_fallback_deduplication_and_invalid_parameters():
             dt,
             max_assets_per_group=0,
         )
+    # Complex scalars must raise ValueError (never TypeError in float())
+    for bad_c in (np.complex64(0.5 + 0j), np.complex128(0.5 + 0j)):
+        with pytest.raises(ValueError):
+            allocate_group_budgets(["g1"], bad_c)
+        with pytest.raises(ValueError):
+            calculate_asset_weights_in_group("g1", 0.5, ["A"], max_weight=bad_c)
+        with pytest.raises(ValueError):
+            apply_exception_multiplier({"A": 0.5}, ["A"], bad_c)
+        with pytest.raises(ValueError):
+            build_portfolio_weights(
+                ["g1"],
+                {"g1": _make_ranking("g1", ["A"], dt)},
+                [],
+                0.5,
+                "risk_on",
+                dt,
+                exception_weight_multiplier=bad_c,
+            )
+    # Complex values inside weight/vol dicts are sanitized cleanly to 0.0
+    assert normalize_weights({"A": np.complex128(0.5 + 0j), "B": 0.4}) == {"A": 0.0, "B": 0.4}
+    assert apply_exception_multiplier({"A": np.complex128(0.5 + 0j), "B": 0.4}, ["B"], 1.5) == {
+        "A": 0.0,
+        "B": pytest.approx(0.6),
+    }
 
 
 def test_portfolio_builder_integration_and_randomized_constraint_invariants():
