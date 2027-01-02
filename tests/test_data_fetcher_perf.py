@@ -339,3 +339,77 @@ def test_fetch_fmp_data_queries_store_once_per_call(tmp_path):
     data = fetcher._fetch_fmp_data("AAPL", "income-statement", "quarter", "2023-01-01", "2023-12-31")
     assert data == [{"date": "2023-03-31"}]
     assert len(store.raw_payload_calls) == 1
+
+
+def test_mixed_timezone_datadate_indexed_and_standardized(tmp_path):
+    df = pd.DataFrame(
+        {
+            "tic": ["AAPL", "AAPL"],
+            "datadate": ["2023-06-30T00:00:00-04:00", "2023-12-31T00:00:00-05:00"],
+            "prccd": [190.0, 195.0],
+            "adj_close": [190.0, 195.0],
+        }
+    )
+    idx = _index_prices_by_ticker(df)
+    assert "AAPL" in idx
+    days, prccd, adj = idx["AAPL"]
+    assert len(days) == 2
+    assert prccd.tolist() == [190.0, 195.0]
+    assert adj.tolist() == [190.0, 195.0]
+
+    fetcher = _make_fetcher(_OfflineMockStore(), tmp_path)
+    std = fetcher._standardize_price_data(df)
+    assert pd.api.types.is_datetime64_any_dtype(std["datadate"].dtype)
+    assert len(std) == 2
+
+
+def test_shares_out_skips_zero_and_uses_positive_fallback(tmp_path):
+    inc = [
+        {
+            "calendarYear": "2023",
+            "period": "Q1",
+            "date": "2023-03-31",
+            "revenue": 1000.0,
+            "netIncome": 200.0,
+            "weightedAverageShsOutDil": 0,
+            "weightedAverageShsOut": 100.0,
+            "filingDate": "2023-05-01",
+            "acceptedDate": "2023-05-01 16:00:00",
+        }
+    ]
+    bal = [
+        {
+            "calendarYear": "2023",
+            "period": "Q1",
+            "date": "2023-03-31",
+            "commonStockSharesOutstanding": 0,
+            "totalStockholdersEquity": 500.0,
+            "totalAssets": 800.0,
+            "totalLiabilities": 300.0,
+        }
+    ]
+    px = pd.DataFrame([{"tic": "AAPL", "datadate": "2023-03-31", "prccd": 150.0, "adj_close": 150.0}])
+    store = _OfflineMockStore(
+        payload_map={("AAPL", "income"): inc, ("AAPL", "balance"): bal},
+        prices_df=px,
+    )
+    fetcher = _make_fetcher(store, tmp_path)
+    fetcher.get_price_data = lambda t, s, e: px
+    tickers_df = pd.DataFrame({"tickers": ["AAPL"], "sectors": ["Tech"]})
+    out = fetcher.get_fundamental_data(tickers_df, "2023-01-01", "2023-12-31")
+    assert len(out) == 1
+    assert out.iloc[0]["BPS"] == pytest.approx(5.0)
+    assert out.iloc[0]["EPS"] == pytest.approx(2.0)
+
+
+def test_fetch_fmp_data_online_negative_cache_avoids_http_refetch(tmp_path):
+    store = _OfflineMockStore(payload_map={})
+    store.get_raw_payload_latest_date = lambda ticker, key, source="FMP": pd.Timestamp.today().strftime("%Y-%m-%d")
+    fetcher = _make_fetcher(store, tmp_path, offline_mode=False, api_key="demo-key")
+
+    with patch("src.data.data_fetcher.requests.get") as mock_get:
+        data = fetcher._fetch_fmp_data("AAPL", "income-statement", "quarter", "2025-01-01", "2026-12-31")
+    assert data == []
+    mock_get.assert_not_called()
+    assert len(store.raw_payload_calls) == 1
+

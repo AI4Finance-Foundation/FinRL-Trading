@@ -201,10 +201,15 @@ def _index_prices_by_ticker(
     if prices is None or prices.empty or 'tic' not in prices.columns or 'datadate' not in prices.columns:
         return {}
 
-    if pd.api.types.is_datetime64_any_dtype(prices['datadate']):
+    if pd.api.types.is_datetime64_any_dtype(prices['datadate'].dtype):
         dt_col = prices['datadate']
     else:
-        dt_col = pd.to_datetime(prices['datadate'], errors='coerce')
+        try:
+            dt_col = pd.to_datetime(prices['datadate'], errors='coerce')
+        except ValueError:
+            dt_col = pd.to_datetime(prices['datadate'], errors='coerce', utc=True)
+        if not pd.api.types.is_datetime64_any_dtype(dt_col.dtype):
+            dt_col = pd.to_datetime(prices['datadate'], errors='coerce', utc=True)
     if getattr(dt_col.dt, 'tz', None) is not None:
         dt_col = dt_col.dt.tz_convert('UTC').dt.tz_localize(None)
     dt_d64 = dt_col.to_numpy(dtype='datetime64[D]', copy=False)
@@ -385,7 +390,13 @@ class BaseDataFetcher(ABC):
                     df['adj_close'] = df.get('Adj Close', df.get('adj_close', df['prccd']))
 
         if not pd.api.types.is_datetime64_any_dtype(df['datadate'].dtype):
-            df['datadate'] = pd.to_datetime(df['datadate'], errors='coerce')
+            try:
+                dt_col = pd.to_datetime(df['datadate'], errors='coerce')
+            except ValueError:
+                dt_col = pd.to_datetime(df['datadate'], errors='coerce', utc=True)
+            if not pd.api.types.is_datetime64_any_dtype(dt_col.dtype):
+                dt_col = pd.to_datetime(df['datadate'], errors='coerce', utc=True)
+            df['datadate'] = dt_col
 
         # Add gvkey column if missing
         if 'gvkey' not in df.columns:
@@ -492,12 +503,21 @@ class FMPFetcher(BaseDataFetcher, DataSource):
                 'profile': 'profile'
             }[endpoint]
 
-            # 1) Local-first: return cached payload directly when present
+            # 1) Local-first: return cached payload directly when present or fresh negative cache
             if start_date and end_date:
                 try:
                     stored = self.data_store.get_raw_payload(ticker, payload_key, start_date, end_date, source='FMP')
                     if stored:
                         return stored
+                    if not self.offline_mode and stored is not None:
+                        latest_str = self.data_store.get_raw_payload_latest_date(ticker, payload_key, source='FMP')
+                        if latest_str:
+                            latest_dt = pd.to_datetime(latest_str)
+                            today = pd.Timestamp.today().normalize()
+                            req_end_dt = pd.to_datetime(end_date)
+                            threshold_dt = min(today - pd.DateOffset(months=3), req_end_dt - pd.DateOffset(months=3))
+                            if latest_dt >= threshold_dt:
+                                return stored
                 except Exception:
                     pass
 
@@ -910,11 +930,16 @@ class FMPFetcher(BaseDataFetcher, DataSource):
                     cash_q = cashflow_by_day.get(q_day, {})
                     ratio_q = ratios_by_day.get(q_day, {})
 
-                    shares_raw = first_present(balance_q, 'commonStockSharesOutstanding')
-                    if shares_raw is None:
-                        shares_raw = first_present(income_q, 'weightedAverageShsOutDil', 'weightedAverageShsOut')
-                    shares_f = to_float(shares_raw, nan)
-                    shares_out = shares_f if (not math.isnan(shares_f) and shares_f != 0.0) else nan
+                    shares_out = nan
+                    for shares_cand in (
+                        balance_q.get('commonStockSharesOutstanding'),
+                        income_q.get('weightedAverageShsOutDil'),
+                        income_q.get('weightedAverageShsOut'),
+                    ):
+                        shares_f = to_float(shares_cand, nan)
+                        if math.isfinite(shares_f) and shares_f > 0.0:
+                            shares_out = shares_f
+                            break
 
                     equity = to_float(first_present(balance_q, 'totalStockholdersEquity'), 0.0)
 
