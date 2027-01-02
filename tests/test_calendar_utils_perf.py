@@ -303,3 +303,77 @@ def test_trading_calendar_index_edge_cases_and_duplicate_from_trading_days():
 def test_available_exchanges_contains_nyse():
     exchanges = get_available_exchanges()
     assert "NYSE" in exchanges
+
+
+def test_review_regressions_tz_series_nearest_bounds_overflow_and_adhoc():
+    # 1. tz-aware pd.Series must work across all batch methods (no TypeError on DatetimeProperties)
+    cal_idx = TradingCalendarIndex("2024-01-01", "2024-01-31", exchange="NYSE")
+    tz_series = pd.Series(pd.date_range("2024-01-01", periods=6, freq="D", tz="America/New_York"))
+    assert np.array_equal(
+        cal_idx.is_trading_days(tz_series),
+        np.array([False, True, True, True, True, False]),
+    )
+    assert cal_idx.trading_days_between_batch(tz_series, tz_series, inclusive="both").tolist() == [
+        0, 1, 1, 1, 1, 0,
+    ]
+    aligned_s = cal_idx.align_to_trading_days(tz_series, method="forward")
+    assert aligned_s.equals(
+        pd.DatetimeIndex(
+            [
+                pd.Timestamp("2024-01-02"),
+                pd.Timestamp("2024-01-02"),
+                pd.Timestamp("2024-01-03"),
+                pd.Timestamp("2024-01-04"),
+                pd.Timestamp("2024-01-05"),
+                pd.Timestamp("2024-01-08"),
+            ]
+        )
+    )
+    assert cal_idx.get_next_trading_days(tz_series.iloc[:3], n_days=1).equals(
+        pd.DatetimeIndex([pd.Timestamp("2024-01-02"), pd.Timestamp("2024-01-03"), pd.Timestamp("2024-01-04")])
+    )
+    assert cal_idx.get_previous_trading_days(tz_series.iloc[2:5], n_days=1).equals(
+        pd.DatetimeIndex([pd.Timestamp("2024-01-02"), pd.Timestamp("2024-01-03"), pd.Timestamp("2024-01-04")])
+    )
+
+    # 2. align_to_trading_day(method="nearest") at lower and upper calendar boundaries
+    assert align_to_trading_day("1900-01-01", method="nearest") == pd.Timestamp("1900-01-02")
+    assert align_to_trading_day("2261-12-31", method="nearest") == pd.Timestamp("2261-12-31")
+    # Non-trading weekend date strictly beyond _MAX_CALENDAR_DATE resolves to last trading day <= _MAX_CALENDAR_DATE
+    assert align_to_trading_day("2262-01-04", method="nearest") == pd.Timestamp("2261-12-31")
+
+    # 3. Extreme n_days / near-boundary dates must raise IndexError (never OutOfBoundsTimedelta/Datetime)
+    with pytest.raises(IndexError):
+        get_next_trading_day("2024-01-01", n_days=100_000)
+    with pytest.raises(IndexError):
+        get_previous_trading_day("2024-01-01", n_days=100_000)
+    with pytest.raises(IndexError):
+        get_next_trading_day("2255-01-01", n_days=3000)
+    with pytest.raises(IndexError):
+        get_previous_trading_day("1920-01-01", n_days=8000)
+    with pytest.raises(IndexError):
+        get_next_trading_day("2261-12-31", n_days=1)
+    with pytest.raises(IndexError):
+        get_previous_trading_day("1900-01-01", n_days=1)
+
+    # 4. _get_exchange_rules must not evaluate truthiness of a DatetimeIndex/ndarray adhoc_sessions
+    nyse_cbd = mcal.get_calendar("NYSE").holidays()
+    cu._get_exchange_rules.cache_clear()
+    fake_cal = type(
+        "_FakeCalWithDatetimeIndexAdhoc",
+        (),
+        {
+            "holidays": lambda self: nyse_cbd,
+            "adhoc_sessions": pd.DatetimeIndex(["2024-01-01"]),
+        },
+    )()
+    orig_get_cal = cu.mcal.get_calendar
+    try:
+        cu.mcal.get_calendar = lambda name: fake_cal
+        rules = cu._get_exchange_rules("_FAKE_IDX_ADHOC")
+        assert rules.adhoc_sessions is not None
+        assert list(rules.adhoc_sessions) == [pd.Timestamp("2024-01-01")]
+    finally:
+        cu.mcal.get_calendar = orig_get_cal
+        cu._get_exchange_rules.cache_clear()
+

@@ -70,7 +70,7 @@ def _get_exchange_rules(exchange: str) -> _ExchangeRules:
         sat_end = None
 
     raw_sessions = getattr(calendar, "adhoc_sessions", None)
-    if raw_sessions:
+    if raw_sessions is not None and len(raw_sessions) > 0:
         adhoc = pd.DatetimeIndex(raw_sessions).normalize()
         if adhoc.tz is not None:
             adhoc = adhoc.tz_localize(None)
@@ -176,11 +176,10 @@ def _normalize_batch_dates(dates: BatchDateLike) -> Tuple[np.ndarray, pd.Datetim
 
     if isinstance(dates, pd.Series):
         if pd.api.types.is_datetime64_any_dtype(dates.dtype):
-            dt = dates.dt
-            if dt.tz is not None:
-                idx = pd.DatetimeIndex(dt).tz_localize(None).normalize()
-            else:
-                idx = pd.DatetimeIndex(dates.to_numpy()).normalize()
+            idx = pd.DatetimeIndex(dates)
+            if idx.tz is not None:
+                idx = idx.tz_localize(None)
+            idx = idx.normalize()
             if idx.isna().any():
                 raise ValueError("dates contains NaT values")
             days = idx.to_numpy(dtype="datetime64[D]").astype(np.int64, copy=False)
@@ -707,15 +706,17 @@ def get_next_trading_day(
         return calendar_index.get_next_trading_day(date, n_days=n)
 
     target = _normalize_date(date)
-    start_ts = target + pd.Timedelta(days=1)
-    if start_ts > _MAX_CALENDAR_DATE:
+    if target >= _MAX_CALENDAR_DATE:
         raise IndexError(f"Not enough future trading days. Need {n}, found 0")
 
+    start_ts = target + pd.Timedelta(days=1)
+    max_span = (_MAX_CALENDAR_DATE - target).days
     span = max(_INITIAL_PAD_DAYS, n * 2 + 10)
     prev_len = -1
 
     for _ in range(_MAX_EXPANSIONS):
-        end_ts = min(_MAX_CALENDAR_DATE, target + pd.Timedelta(days=span))
+        clamped = min(span, max_span)
+        end_ts = _MAX_CALENDAR_DATE if clamped >= max_span else target + pd.Timedelta(days=clamped)
         trading_days = _get_valid_days_index(start_ts, end_ts, exchange)
         if len(trading_days) >= n:
             return trading_days[n - 1]
@@ -747,15 +748,17 @@ def get_previous_trading_day(
         return calendar_index.get_previous_trading_day(date, n_days=n)
 
     target = _normalize_date(date)
-    end_ts = target - pd.Timedelta(days=1)
-    if end_ts < _MIN_CALENDAR_DATE:
+    if target <= _MIN_CALENDAR_DATE:
         raise IndexError(f"Not enough past trading days. Need {n}, found 0")
 
+    end_ts = target - pd.Timedelta(days=1)
+    max_span = (target - _MIN_CALENDAR_DATE).days
     span = max(_INITIAL_PAD_DAYS, n * 2 + 10)
     prev_len = -1
 
     for _ in range(_MAX_EXPANSIONS):
-        start_ts = max(_MIN_CALENDAR_DATE, target - pd.Timedelta(days=span))
+        clamped = min(span, max_span)
+        start_ts = _MIN_CALENDAR_DATE if clamped >= max_span else target - pd.Timedelta(days=clamped)
         trading_days = _get_valid_days_index(start_ts, end_ts, exchange)
         if len(trading_days) >= n:
             return trading_days[-n]
@@ -795,11 +798,15 @@ def align_to_trading_day(
 
     target = _normalize_date(date)
     target_day = _timestamp_to_epoch_day(target)
+    max_back = (target - _MIN_CALENDAR_DATE).days
+    max_fwd = (_MAX_CALENDAR_DATE - target).days
     pad = _INITIAL_PAD_DAYS
 
     for _ in range(_MAX_EXPANSIONS):
-        start_ts = max(_MIN_CALENDAR_DATE, target - pd.Timedelta(days=pad))
-        end_ts = min(_MAX_CALENDAR_DATE, target + pd.Timedelta(days=pad))
+        back_days = min(pad, max_back)
+        fwd_days = min(pad, max_fwd)
+        start_ts = _MIN_CALENDAR_DATE if back_days >= max_back else target - pd.Timedelta(days=back_days)
+        end_ts = _MAX_CALENDAR_DATE if fwd_days >= max_fwd else target + pd.Timedelta(days=fwd_days)
         trading_days = _get_valid_days_index(start_ts, end_ts, exchange)
 
         if len(trading_days) > 0:
@@ -825,9 +832,9 @@ def align_to_trading_day(
                     if (nxt - target_day) <= (target_day - prv):
                         return trading_days[pos]
                     return trading_days[pos - 1]
-                if has_next and end_ts >= _MAX_CALENDAR_DATE:
+                if has_next and start_ts <= _MIN_CALENDAR_DATE:
                     return trading_days[pos]
-                if has_prev and start_ts <= _MIN_CALENDAR_DATE:
+                if has_prev and end_ts >= _MAX_CALENDAR_DATE:
                     return trading_days[pos - 1]
 
         if start_ts <= _MIN_CALENDAR_DATE and end_ts >= _MAX_CALENDAR_DATE:
