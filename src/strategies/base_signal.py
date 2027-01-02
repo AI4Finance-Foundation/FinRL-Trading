@@ -33,12 +33,14 @@ class BaseSignalEngine:
 
         # data are read in this period
         data_start_date=None,
-        data_end_date=None
+        data_end_date=None,
+        signal_log_path="./log/signal_df.csv",
     ):
         self.strategy_name = strategy_name
         self.universe_mgr = universe_mgr
         self.chunk_size = chunk_size
         self.multi_file = multi_file
+        self.signal_log_path = signal_log_path
         #  time parameters are parsed in advance
         self.signal_start_date = pd.to_datetime(signal_start_date) if signal_start_date else None
         self.signal_end_date   = pd.to_datetime(signal_end_date) if signal_end_date else None
@@ -73,6 +75,7 @@ class BaseSignalEngine:
             print(f"[READ] {path} ...")
 
             chunks = []
+            empty_template = None
             for chunk in pd.read_csv(path, chunksize=self.chunk_size):
 
                 # rename_map：内部名 ← 文件名
@@ -94,6 +97,10 @@ class BaseSignalEngine:
                     chunk["date"] = pd.to_datetime(chunk["date"])
                 else:
                     raise ValueError(f"{path} 缺少 date/datetime 列")
+
+                if empty_template is None:
+                    empty_template = chunk.iloc[0:0].copy()
+
                 # === data time filter ===
                 if self.data_start_date is not None:
                     chunk = chunk[chunk["date"] >= self.data_start_date]
@@ -106,8 +113,13 @@ class BaseSignalEngine:
 
                 chunks.append(chunk)
 
-            df = pd.concat(chunks, ignore_index=True)
-            df = df.sort_values("date")
+            if chunks:
+                df = pd.concat(chunks, ignore_index=True)
+                df = df.sort_values("date")
+            elif empty_template is not None:
+                df = empty_template.reset_index(drop=True)
+            else:
+                df = pd.DataFrame(columns=["date", "tic"])
 
             price_dict[tic] = df
             print(f"      ✓ loaded {len(df)} rows for {tic}")
@@ -121,6 +133,7 @@ class BaseSignalEngine:
         print(f"[READ] Big file in chunks: {filepath}")
 
         chunks = []
+        empty_template = None
         for chunk in pd.read_csv(filepath, chunksize=self.chunk_size):
             rename_map = {
                 file_col: internal_col
@@ -138,6 +151,9 @@ class BaseSignalEngine:
             else:
                 raise ValueError("文件缺少 date/datetime 列")
 
+            if empty_template is None:
+                empty_template = chunk.iloc[0:0].copy()
+
             # === data time filter ===
             if self.data_start_date is not None:
                 chunk = chunk[chunk["date"] >= self.data_start_date]
@@ -151,10 +167,15 @@ class BaseSignalEngine:
 
             chunks.append(chunk)
 
-        df = pd.concat(chunks, ignore_index=True)
-        df = df.sort_values(["tic", "date"])
+        if chunks:
+            df = pd.concat(chunks, ignore_index=True)
+            df = df.sort_values(["tic", "date"])
+        elif empty_template is not None:
+            df = empty_template.reset_index(drop=True)
+        else:
+            df = pd.DataFrame(columns=["date", "tic"])
         return df
-        
+
     # expand signal to daily, weekly, monthly
 
     def _expand_signal_to_daily(self, signal_df):
@@ -170,14 +191,19 @@ class BaseSignalEngine:
         # -------- 周频：覆盖至下次周信号 --------
         if freq == "W":
             idx = signal_df.index
+            if len(idx) == 0:
+                return signal_df.reindex(cal).fillna(0)
             next_idx = list(idx[1:]) + [idx[-1] + pd.Timedelta(days=7)]
-            
+
             records = []
             for start, end in zip(idx, next_idx):
                 mask = (cal >= start) & (cal < end)
                 for d in cal[mask]:
                     s = signal_df.loc[start]
                     records.append( (d, s) )
+
+            if not records:
+                return pd.DataFrame(0.0, index=cal, columns=signal_df.columns)
 
             out = pd.DataFrame({"date": [r[0] for r in records]}).set_index("date")
             for col in signal_df.columns:
@@ -187,6 +213,8 @@ class BaseSignalEngine:
         # -------- 月频：覆盖至下次月信号 --------
         if freq == "M":
             idx = signal_df.index
+            if len(idx) == 0:
+                return signal_df.reindex(cal).fillna(0)
             next_idx = list(idx[1:]) + [idx[-1] + pd.offsets.MonthEnd(1)]
 
             records = []
@@ -195,6 +223,9 @@ class BaseSignalEngine:
                 for d in cal[mask]:
                     s = signal_df.loc[start]
                     records.append((d, s))
+
+            if not records:
+                return pd.DataFrame(0.0, index=cal, columns=signal_df.columns)
 
             out = pd.DataFrame({"date": [r[0] for r in records]}).set_index("date")
             for col in signal_df.columns:
@@ -211,7 +242,10 @@ class BaseSignalEngine:
         # ---- Step 1: 读入 ----
         if self.multi_file:
             price_dict = self.load_price_data_multi_file(price_source, tics)
-            full_df = pd.concat(price_dict.values(), ignore_index=True)
+            if price_dict:
+                full_df = pd.concat(price_dict.values(), ignore_index=True)
+            else:
+                full_df = pd.DataFrame(columns=["date", "tic"])
         else:
             full_df = self.load_price_data_single_file(price_source)
         # === data time filter ===
@@ -243,13 +277,22 @@ class BaseSignalEngine:
             signal_list.append(sig)
             self.logger.log_raw_signal(tic, sig)
 
-        signal_df = pd.concat(signal_list, axis=1).fillna(0)
-        signal_df.to_csv("./log/signal_df.csv")
+        if signal_list:
+            signal_df = pd.concat(signal_list, axis=1).fillna(0)
+        else:
+            signal_df = pd.DataFrame()
+
+        if self.signal_log_path:
+            log_dir = os.path.dirname(self.signal_log_path)
+            if log_dir:
+                os.makedirs(log_dir, exist_ok=True)
+            signal_df.to_csv(self.signal_log_path)
+
         final_df = self._expand_signal_to_daily(signal_df)
         # =========================================================
-        # filter daily signals by universe 
+        # filter daily signals by universe
         # =========================================================
-        if self.universe_mgr is not None:
+        if self.universe_mgr is not None and not final_df.empty:
             univ_mgr = self.universe_mgr
 
             # get all trading dates
