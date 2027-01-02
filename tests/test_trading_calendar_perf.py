@@ -172,3 +172,57 @@ def test_get_exchange_timezone_returns_zoneinfo_without_pytz():
     assert jpx_tz.key == "Asia/Tokyo"
     lse_tz = tc._get_exchange_timezone("LSE")
     assert lse_tz.key == "Europe/London"
+    cme_tz = tc._get_exchange_timezone("CME_Equity")
+    assert cme_tz.key == "America/Chicago"
+
+
+def test_get_missing_trading_days_caps_at_latest_existing_le_end():
+    from zoneinfo import ZoneInfo
+
+    # Ensure dates beyond end_str do not disable the cap when end_date >= exchange today
+    with patch.object(tc, "_cached_trading_days", return_value=["2026-12-30", "2026-12-31", "2027-01-02"]) as mock_ctd:
+        missing = tc.get_missing_trading_days(
+            ["2026-12-29", "2026-12-30", "2026-12-31"],
+            "2026-12-29",
+            "2099-01-01",
+            exchange="NYSE",
+        )
+        assert missing == ["2027-01-02"]
+        mock_ctd.assert_called_once_with("NYSE", "2026-12-29", "2026-12-31")
+
+    # Exact counterexample: today=2027-01-02, end_date=2027-01-02, existing includes 2027-01-03
+    with (
+        patch.object(tc, "datetime") as mock_dt,
+        patch.object(tc, "_cached_trading_days", return_value=["2026-12-30", "2026-12-31", "2027-01-02"]) as mock_ctd2,
+    ):
+        mock_dt.now.return_value = datetime(2027, 1, 2, 12, 0, tzinfo=ZoneInfo("America/New_York"))
+        mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+        missing2 = tc.get_missing_trading_days(
+            ["2026-12-29", "2026-12-30", "2027-01-03"],
+            "2026-12-29",
+            "2027-01-02",
+            exchange="NYSE",
+        )
+        assert missing2 == ["2026-12-31", "2027-01-02"]
+        mock_ctd2.assert_called_once_with("NYSE", "2026-12-29", "2026-12-30")
+
+
+def test_filter_trading_days_accepts_pandas_and_numpy_containers():
+    expected = ["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"]
+    assert tc.filter_trading_days(pd.date_range("2024-01-01", "2024-01-05")) == expected
+    assert tc.filter_trading_days(pd.Series(["2024-01-01", "2024-01-02"])) == ["2024-01-02"]
+    assert tc.filter_trading_days(pd.Index(["2024-01-01", "2024-01-02"])) == ["2024-01-02"]
+    assert tc.filter_trading_days(pd.date_range("2024-01-01", "2024-01-05").to_numpy()) == expected
+
+
+def test_tz_aware_stdlib_datetime_converts_to_utc():
+    dt = datetime(2024, 1, 1, 20, 0, tzinfo=timezone(timedelta(hours=-5)))  # 2024-01-02 01:00 UTC
+    assert tc._parse_single_date(dt) == date(2024, 1, 2)
+    assert tc.is_trading_day(dt) is True
+    assert tc.is_trading_day(pd.Timestamp(dt)) is True
+
+
+def test_consolidate_date_ranges_mixed_format_series():
+    res = tc.consolidate_date_ranges(pd.Series(["2024-01-02", "2024/01/03"]))
+    assert res == [("2024-01-02", "2024-01-03")]
+

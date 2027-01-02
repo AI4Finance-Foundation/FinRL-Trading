@@ -6,7 +6,7 @@ Provides functions to get trading days and check if dates are trading days.
 Uses pandas_market_calendars or exchange_calendars if available, with fallback to basic logic.
 """
 
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from functools import lru_cache
 import logging
 from typing import Iterable, List, Optional, Set, Tuple, Union
@@ -33,7 +33,7 @@ _EXCHANGE_TZ_MAP = {
     'AMEX': 'America/New_York',
     'LSE': 'Europe/London',
     'JPX': 'Asia/Tokyo',
-    'CME_Equity': 'America/Chicago',
+    'CME_EQUITY': 'America/Chicago',
     'XNYS': 'America/New_York',
     'XNAS': 'America/New_York',
     'XLON': 'Europe/London',
@@ -144,6 +144,8 @@ def _parse_single_date(value: DateLike) -> date:
         ts = value.tz_convert('UTC').tz_localize(None) if value.tzinfo is not None else value
         return date(ts.year, ts.month, ts.day)
     if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            value = value.astimezone(timezone.utc)
         return value.date()
     if isinstance(value, date):
         return value
@@ -189,10 +191,15 @@ def _parse_dates_to_epoch_days(dates: Iterable[DateLike]) -> np.ndarray:
         try:
             dt_idx = pd.DatetimeIndex(pd.to_datetime(raw, format='%Y-%m-%d'))
         except (ValueError, TypeError):
-            try:
-                dt_idx = pd.DatetimeIndex(pd.to_datetime(raw))
-            except ValueError:
-                dt_idx = pd.DatetimeIndex(pd.to_datetime(raw, utc=True))
+            dt_idx = None
+            for kwargs in ({}, {'format': 'mixed'}, {'format': 'mixed', 'utc': True}, {'utc': True}):
+                try:
+                    dt_idx = pd.DatetimeIndex(pd.to_datetime(raw, **kwargs))
+                    break
+                except (ValueError, TypeError):
+                    continue
+            if dt_idx is None:
+                raise ValueError(f"Unable to parse dates: {raw!r}")
         if dt_idx.tz is not None:
             dt_idx = dt_idx.tz_convert('UTC').tz_localize(None)
         d64 = dt_idx.to_numpy(dtype='datetime64[D]', copy=False)
@@ -315,7 +322,7 @@ def filter_trading_days(dates: Iterable[DateLike], exchange: str = 'NYSE') -> Li
     Returns:
         List of trading-day dates in YYYY-MM-DD format (preserving input order)
     """
-    if not dates:
+    if dates is None:
         return []
 
     date_list = dates if isinstance(dates, (list, tuple)) else list(dates)
@@ -415,8 +422,8 @@ def get_missing_trading_days(existing_dates: Iterable[DateLike], start_date: Dat
 
     # If end_date is today or later in exchange timezone, cap end_date at latest existing date <= end_date
     if end_date_dt >= now_exchange and existing_set:
-        latest_existing = max(existing_set)
-        if latest_existing <= end_str:
+        latest_existing = max((d for d in existing_set if d <= end_str), default=None)
+        if latest_existing is not None:
             end_str = latest_existing
 
     if start_str > end_str:
