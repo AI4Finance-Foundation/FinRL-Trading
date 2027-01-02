@@ -41,11 +41,11 @@ _EMPTY_SERIES = pd.Series(
 
 
 def _normalize_as_of_timestamp(value: DateLike) -> pd.Timestamp:
-    """Normalize a scalar date-like value to a pd.Timestamp, rejecting NaT/None."""
+    """Normalize a scalar date-like value to a tz-naive UTC pd.Timestamp, rejecting NaT/None."""
     if type(value) is pd.Timestamp:
         if pd.isna(value):
             raise ValueError(f"Invalid as_of_date: {value!r}")
-        return value
+        return value.tz_convert("UTC").tz_localize(None) if value.tzinfo is not None else value
 
     if value is None or isinstance(value, (list, tuple, set, dict, np.ndarray, pd.Index, pd.Series)):
         raise ValueError(f"Expected a scalar date-like value, got {type(value).__name__}")
@@ -53,21 +53,50 @@ def _normalize_as_of_timestamp(value: DateLike) -> pd.Timestamp:
     ts = pd.Timestamp(value)
     if pd.isna(ts):
         raise ValueError(f"Invalid as_of_date: {value!r}")
-    return ts
+    return ts.tz_convert("UTC").tz_localize(None) if ts.tzinfo is not None else ts
 
 
-def _align_cutoff_to_index(as_of_ts: pd.Timestamp, idx_tz: Any) -> pd.Timestamp:
-    """Align as_of_ts timezone to match a DatetimeIndex's timezone safely."""
-    if idx_tz is None:
-        return as_of_ts.tz_localize(None) if as_of_ts.tzinfo is not None else as_of_ts
-    if as_of_ts.tzinfo is None:
-        return as_of_ts.tz_localize(idx_tz)
-    return as_of_ts.tz_convert(idx_tz)
+def _normalize_index_to_utc_naive(idx: pd.Index) -> pd.DatetimeIndex:
+    """Convert any DatetimeIndex or date-like Index to tz-naive UTC DatetimeIndex."""
+    if type(idx) is pd.DatetimeIndex:
+        return idx.tz_convert("UTC").tz_localize(None) if idx.tz is not None else idx
+    try:
+        dt_idx = pd.DatetimeIndex(idx)
+    except (TypeError, ValueError):
+        dt_idx = pd.DatetimeIndex(pd.to_datetime(idx, utc=True))
+    return dt_idx.tz_convert("UTC").tz_localize(None) if dt_idx.tz is not None else dt_idx
 
 
-def _to_naive_timestamp(ts: pd.Timestamp) -> pd.Timestamp:
-    """Convert a scalar Timestamp to tz-naive for consistent audit date comparisons."""
-    return ts.tz_localize(None) if ts.tzinfo is not None else ts
+def _lookup_price_as_of(series: pd.Series, as_of_ts: pd.Timestamp) -> float:
+    """Extract latest finite price at or before tz-naive UTC ``as_of_ts``."""
+    if series is None or len(series) == 0:
+        return float("nan")
+
+    idx = _normalize_index_to_utc_naive(series.index)
+    if idx.hasnans:
+        valid = idx.notna()
+        series = series[valid]
+        idx = series.index
+        if len(series) == 0:
+            return float("nan")
+
+    if idx.is_monotonic_increasing and idx.is_unique:
+        pos = int(idx.searchsorted(as_of_ts, side="right"))
+        if pos == 0:
+            return float("nan")
+        return _extract_last_price_safe(series.iloc[pos - 1 : pos])
+
+    if not idx.is_unique:
+        keep = ~idx.duplicated(keep="last")
+        series = series[keep]
+        idx = series.index
+    if not idx.is_monotonic_increasing:
+        series = series.sort_index()
+        idx = series.index
+    pos = int(idx.searchsorted(as_of_ts, side="right"))
+    if pos == 0:
+        return float("nan")
+    return _extract_last_price_safe(series.iloc[pos - 1 : pos])
 
 
 def _series_tail_returns(series: pd.Series) -> pd.Series:
@@ -209,7 +238,11 @@ class AdaptiveRotationEngine:
         gs_lb = int(self.config.group_strength.lookback_weeks)
         rank_lb = int(self.config.ranking.zscore_window or 12)
         strong_cfg = self.config.exception.strong_signal
-        ss_lb = int(strong_cfg.return_lookback_weeks) if (strong_cfg is not None and strong_cfg.enabled) else 0
+        ss_lb = (
+            int(strong_cfg.return_lookback_weeks) + 1
+            if (strong_cfg is not None and strong_cfg.enabled)
+            else 0
+        )
 
         base_lb = max(gs_lb + 1, rank_lb + 1, ss_lb)
 
@@ -230,9 +263,9 @@ class AdaptiveRotationEngine:
         symbol_lookbacks: Dict[str, int] = {
             "^GSPC": spx_lb,
             "^VIX": vix_lb,
-            bench_sym: bench_lb,
             "QQQ": max(bench_lb, base_lb),
         }
+        symbol_lookbacks[bench_sym] = max(symbol_lookbacks.get(bench_sym, 0), bench_lb)
         return base_lb, symbol_lookbacks
 
     def _slice_prices_as_of(
@@ -249,6 +282,7 @@ class AdaptiveRotationEngine:
         Unused universe symbols are counted in ``symbols_available`` and
         ``date_range`` without allocating Series slices.
         """
+        as_of_ts = _normalize_as_of_timestamp(as_of_date)
         default_lb, special_lbs = self._compute_lookback_requirements()
         prices_as_of: Dict[str, pd.Series] = {}
         symbols_available = 0
@@ -259,34 +293,48 @@ class AdaptiveRotationEngine:
         float64_dtype = np.dtype(np.float64)
 
         # Call-local memoization strictly within this single _slice_prices_as_of invocation
-        # (no cross-call state) to avoid re-checking and re-searching identical DatetimeIndex objects
+        # (no cross-call state) to avoid re-normalizing and re-searching identical index objects
         # shared across hundreds of symbols in the same universe.
-        idx_info_cache: Dict[int, Tuple[pd.DatetimeIndex, bool, pd.Timestamp, int, Optional[pd.Timestamp], Optional[pd.Timestamp]]] = {}
+        tz_norm_cache: Dict[int, Tuple[pd.Index, pd.DatetimeIndex]] = {}
+        idx_info_cache: Dict[int, Tuple[pd.DatetimeIndex, bool, int, Optional[pd.Timestamp], Optional[pd.Timestamp]]] = {}
 
         for sym, raw_series in prices_dict.items():
             if raw_series is None or len(raw_series) == 0:
                 continue
 
-            idx = raw_series.index
-            if not isinstance(idx, pd.DatetimeIndex):
+            raw_idx = raw_series.index
+            cached_norm = tz_norm_cache.get(id(raw_idx))
+            if cached_norm is not None and cached_norm[0] is raw_idx:
+                idx = cached_norm[1]
+            else:
+                idx = _normalize_index_to_utc_naive(raw_idx)
+                tz_norm_cache[id(raw_idx)] = (raw_idx, idx)
+
+            if idx is not raw_idx:
                 raw_series = raw_series.copy(deep=False)
-                raw_series.index = pd.DatetimeIndex(idx)
+                raw_series.index = idx
+
+            if idx.hasnans:
+                valid = idx.notna()
+                raw_series = raw_series[valid]
                 idx = raw_series.index
+                if len(raw_series) == 0:
+                    continue
 
             cached = idx_info_cache.get(id(idx))
             if cached is not None and cached[0] is idx:
-                _, is_clean, cutoff, pos, cached_first, cached_last = cached
+                _, is_clean, pos, cached_first, cached_last = cached
                 if not is_clean:
                     # Non-monotonic or non-unique index: always deduplicate & sort full series
                     series = raw_series[~idx.duplicated(keep="last")] if not idx.is_unique else raw_series
                     if not series.index.is_monotonic_increasing:
                         series = series.sort_index()
                     idx_s = series.index
-                    pos = int(idx_s.searchsorted(cutoff, side="right"))
+                    pos = int(idx_s.searchsorted(as_of_ts, side="right"))
                     if pos == 0:
                         continue
-                    first_ts = _to_naive_timestamp(idx_s[0])
-                    last_ts = _to_naive_timestamp(idx_s[pos - 1])
+                    first_ts = idx_s[0]
+                    last_ts = idx_s[pos - 1]
                 else:
                     series = raw_series
                     first_ts = cached_first
@@ -294,29 +342,28 @@ class AdaptiveRotationEngine:
                 if pos == 0 or first_ts is None or last_ts is None:
                     continue
             else:
-                cutoff = _align_cutoff_to_index(as_of_date, idx.tz)
                 is_clean = bool(idx.is_monotonic_increasing and idx.is_unique)
                 if is_clean:
                     series = raw_series
-                    pos = int(idx.searchsorted(cutoff, side="right"))
-                    first_ts = _to_naive_timestamp(idx[0])
+                    pos = int(idx.searchsorted(as_of_ts, side="right"))
+                    first_ts = idx[0]
                     if pos > 0:
-                        last_ts = _to_naive_timestamp(idx[pos - 1])
-                        idx_info_cache[id(idx)] = (idx, True, cutoff, pos, first_ts, last_ts)
+                        last_ts = idx[pos - 1]
+                        idx_info_cache[id(idx)] = (idx, True, pos, first_ts, last_ts)
                     else:
                         last_ts = None
-                        idx_info_cache[id(idx)] = (idx, True, cutoff, 0, first_ts, None)
+                        idx_info_cache[id(idx)] = (idx, True, 0, first_ts, None)
                 else:
                     series = raw_series[~idx.duplicated(keep="last")] if not idx.is_unique else raw_series
                     if not series.index.is_monotonic_increasing:
                         series = series.sort_index()
                     idx_s = series.index
-                    pos = int(idx_s.searchsorted(cutoff, side="right"))
+                    pos = int(idx_s.searchsorted(as_of_ts, side="right"))
                     if len(idx_s) == 0:
                         continue
-                    first_ts = _to_naive_timestamp(idx_s[0])
-                    last_ts = _to_naive_timestamp(idx_s[pos - 1]) if pos > 0 else None
-                    idx_info_cache[id(idx)] = (idx, False, cutoff, 0, None, None)
+                    first_ts = idx_s[0]
+                    last_ts = idx_s[pos - 1] if pos > 0 else None
+                    idx_info_cache[id(idx)] = (idx, False, 0, None, None)
 
                 if pos == 0 or first_ts is None or last_ts is None:
                     continue
@@ -479,24 +526,15 @@ class AdaptiveRotationEngine:
             )
 
             next_positions: Dict[str, PositionState] = {}
+            updated_pos = self._current_positions
             for sym, w in weights.weights.items():
-                if w > 0.0 and sym in prices_dict:
-                    series = prices_dict[sym]
-                    if len(series) == 0:
-                        continue
-                    idx = series.index
-                    cutoff = _align_cutoff_to_index(dt, getattr(idx, "tz", None))
-                    if idx.is_monotonic_increasing and idx.is_unique:
-                        pos = int(idx.searchsorted(cutoff, side="right"))
-                        if pos == 0:
-                            continue
-                        px = _extract_last_price_safe(series.iloc[pos - 1 : pos])
-                    else:
-                        sub = series[~idx.duplicated(keep="last")].sort_index()
-                        sub = sub[sub.index <= cutoff]
-                        if len(sub) == 0:
-                            continue
-                        px = _extract_last_price_safe(sub)
+                if w <= 0.0:
+                    continue
+                if sym in updated_pos:
+                    # Preserve entry_date, entry_price, peak_price, and cooldown state for continuing positions
+                    next_positions[sym] = updated_pos[sym]
+                elif sym in prices_dict:
+                    px = _lookup_price_as_of(prices_dict[sym], dt)
                     if np.isfinite(px) and px > 0.0:
                         next_positions[sym] = self.risk_manager.create_position(sym, dt, px)
 
@@ -507,12 +545,13 @@ class AdaptiveRotationEngine:
                 'audit': audit_log,
             })
 
+        self._current_positions = current_positions
         return results
 
     def _dataframe_to_dict(self, df: pd.DataFrame) -> Dict[str, pd.Series]:
         """
         Convert a long-format price DataFrame [date, symbol, close] to a dict of
-        chronologically sorted, deduplicated float64 Series in a single grouping pass.
+        chronologically sorted, deduplicated tz-naive UTC float64 Series in a single grouping pass.
         """
         if df.empty:
             return {}
@@ -528,41 +567,52 @@ class AdaptiveRotationEngine:
         else:
             close_vals = close_col.to_numpy(copy=False)
 
-        date_idx = pd.DatetimeIndex(df["date"])
-        if date_idx.tz is not None:
-            date_idx = date_idx.tz_localize(None)
+        date_idx = _normalize_index_to_utc_naive(df["date"])
+        sym_arr = df["symbol"].to_numpy(copy=False)
+        if date_idx.hasnans:
+            valid = date_idx.notna()
+            if not valid.any():
+                return {}
+            date_idx = date_idx[valid]
+            close_vals = close_vals[valid]
+            sym_arr = sym_arr[valid]
 
         global_sorted_unique = date_idx.is_monotonic_increasing and date_idx.is_unique
 
-        # Fast path for sorted long-format panel DataFrames with shared calendar
-        if global_sorted_unique:
-            sym_col = df["symbol"]
-            codes, uniques = pd.factorize(sym_col, sort=False)
+        # Fast path for stacked long-format panel DataFrames with shared sorted calendar
+        if date_idx.is_unique:
+            codes, uniques = pd.factorize(sym_arr, sort=False)
             n_groups = len(uniques)
-            n_rows = len(df)
-            if n_groups > 0 and n_rows % n_groups == 0:
+            n_rows = len(date_idx)
+            if n_groups > 0 and bool((codes >= 0).all()) and n_rows % n_groups == 0:
                 n_bars = n_rows // n_groups
                 first_idx = date_idx[:n_bars]
-                if n_groups == 1 or np.array_equal(
-                    date_idx.asi8.reshape(n_groups, n_bars),
-                    np.broadcast_to(first_idx.asi8, (n_groups, n_bars)),
+                if (
+                    first_idx.is_monotonic_increasing
+                    and first_idx.is_unique
+                    and (
+                        n_groups == 1
+                        or np.array_equal(
+                            date_idx.asi8.reshape(n_groups, n_bars),
+                            np.broadcast_to(first_idx.asi8, (n_groups, n_bars)),
+                        )
+                    )
+                    and (n_groups == 1 or bool(np.all(codes[:-1] <= codes[1:])))
                 ):
-                    contiguous_codes = n_groups == 1 or bool(np.all(codes[:-1] <= codes[1:]))
-                    if contiguous_codes:
-                        prices_dict: Dict[str, pd.Series] = {}
-                        for i, sym in enumerate(uniques):
-                            s_i = i * n_bars
-                            e_i = s_i + n_bars
-                            prices_dict[sym] = pd.Series(
-                                close_vals[s_i:e_i],
-                                index=first_idx,
-                                copy=False,
-                            )
-                        return prices_dict
+                    prices_dict: Dict[str, pd.Series] = {}
+                    for i, sym in enumerate(uniques):
+                        s_i = i * n_bars
+                        e_i = s_i + n_bars
+                        prices_dict[sym] = pd.Series(
+                            close_vals[s_i:e_i],
+                            index=first_idx,
+                            copy=False,
+                        )
+                    return prices_dict
 
-        # General single-pass groupby path (handles unsorted / duplicate / ragged panels)
+        # General single-pass groupby path (handles unsorted / duplicate / ragged / null-symbol panels)
         work_df = pd.DataFrame(
-            {"symbol": df["symbol"].to_numpy(copy=False), "date": date_idx, "close": close_vals}
+            {"symbol": sym_arr, "date": date_idx, "close": close_vals}
         )
         prices_dict = {}
         if global_sorted_unique:

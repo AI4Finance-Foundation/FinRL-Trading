@@ -235,3 +235,185 @@ def test_run_backtest_and_export_weights_to_dataframe():
     empty_df = AdaptiveRotationEngine.export_weights_to_dataframe([])
     assert list(empty_df.columns) == ["date", "cash", "regime"]
     assert len(empty_df) == 0
+
+
+def test_review_regressions_all_five_adaptive_rotation_engine_fixes():
+    dates, prices = _build_synthetic_universe(n_symbols=6, n_bars=80, seed=31)
+    asset_syms = [f"SYM{i:03d}" for i in range(6)]
+    cfg = _build_config_for_symbols(asset_syms, n_groups=2)
+    engine = AdaptiveRotationEngine(cfg)
+
+    # 1. Tz-aware DataFrame + tz-aware as_of_date (no TypeError), cross-tz look-ahead prevention,
+    # DST fall-back preservation, and tz-aware as_of_date with missing ^GSPC
+    utc_idx = dates.tz_localize("UTC")
+    utc_prices = {sym: pd.Series(ser.to_numpy(), index=utc_idx) for sym, ser in prices.items()}
+    utc_df = pd.concat(
+        [pd.DataFrame({"date": ser.index, "symbol": sym, "close": ser.to_numpy()}) for sym, ser in utc_prices.items()],
+        ignore_index=True,
+    )
+    w_naive, a_naive = engine.run(prices, dates[65])
+    w_tz, a_tz = engine.run(utc_df, utc_idx[65])
+    assert w_naive.weights == w_tz.weights
+    assert a_naive.regime == a_tz.regime
+
+    # Missing QQQ with tz-aware as_of_date must not raise TypeError on _EMPTY_SERIES comparison
+    no_qqq = {sym: ser for sym, ser in utc_prices.items() if sym != "QQQ"}
+    _, a_no_qqq = engine.run(no_qqq, utc_idx[65])
+    assert a_no_qqq.date.tzinfo is None
+
+    # Missing ^GSPC with tz-aware as_of_date raises ValueError("No data available"), never TypeError
+    no_spx = {sym: ser for sym, ser in utc_prices.items() if sym != "^GSPC"}
+    with pytest.raises(ValueError, match="No data available"):
+        engine.run(no_spx, utc_idx[65])
+
+    # Cross-timezone look-ahead: bar at 2024-02-01 16:00-05:00 (21:00 UTC) must NOT leak
+    # into as_of_date = 2024-02-01 18:00+00:00 (3 hours earlier), whereas 12:00-05:00 (17:00 UTC) is included
+    tz_ser = pd.Series(
+        [100.0, 999.0],
+        index=pd.date_range("2024-02-01 12:00:00", periods=2, freq="4h", tz="America/New_York"),
+    )
+    sliced_tz, cnt_tz, _ = engine._slice_prices_as_of(
+        {"AAPL": tz_ser},
+        pd.Timestamp("2024-02-01 18:00:00+00:00"),
+        {"AAPL"},
+    )
+    assert cnt_tz == 1
+    assert list(sliced_tz["AAPL"].values) == [100.0]
+
+    # Bar at 2024-02-01 21:00-05:00 (2024-02-02 02:00 UTC) must NOT leak into 2024-02-01 22:00+00:00
+    tz_ser2 = pd.Series(
+        [100.0, 999.0],
+        index=pd.DatetimeIndex(
+            [pd.Timestamp("2024-02-01 17:00:00", tz="America/New_York"), pd.Timestamp("2024-02-01 21:00:00", tz="America/New_York")]
+        ),
+    )
+    sliced_tz2, cnt_tz2, _ = engine._slice_prices_as_of(
+        {"AAPL": tz_ser2},
+        pd.Timestamp("2024-02-01 22:00:00+00:00"),
+        {"AAPL"},
+    )
+    assert cnt_tz2 == 1
+    assert list(sliced_tz2["AAPL"].values) == [100.0]
+
+    # DST fall-back hour preservation: both 01:30-04:00 and 01:30-05:00 remain distinct
+    dst_idx = pd.date_range("2024-11-03 00:30:00", periods=3, freq="1h", tz="America/New_York")
+    dst_df = pd.DataFrame({"date": dst_idx, "symbol": ["AAPL", "AAPL", "AAPL"], "close": [99.0, 100.0, 101.0]})
+    dst_dict = engine._dataframe_to_dict(dst_df)
+    assert len(dst_dict["AAPL"]) == 3
+    assert list(dst_dict["AAPL"].values) == [99.0, 100.0, 101.0]
+
+    # Mixed-offset string timestamps (DST fall-back) also convert cleanly via UTC
+    mixed_ser = pd.Series(
+        [100.0, 101.0],
+        index=pd.Index(["2024-11-03 01:30:00-04:00", "2024-11-03 01:30:00-05:00"]),
+    )
+    sliced_dst, cnt_dst, _ = engine._slice_prices_as_of(
+        {"AAPL": mixed_ser}, pd.Timestamp("2024-11-03 23:59:59+00:00"), {"AAPL"}
+    )
+    assert cnt_dst == 1
+    assert list(sliced_dst["AAPL"].values) == [100.0, 101.0]
+
+    # 2. run_backtest preserves continuing position entry/peak so stop-loss triggers & updates _current_positions,
+    # and handles non-DatetimeIndex (string / datetime.date) Series
+    bt_cfg = _build_config_for_symbols(["SYM000", "SYM001", "SYM002", "SYM003"], n_groups=2)
+    bt_cfg.portfolio.max_active_groups = 2
+    bt_cfg.ranking.top_n_per_group = 2
+    bt_cfg.portfolio.weighting.scheme = "equal"
+    bt_cfg.portfolio.allow_exception = False
+    bt_cfg.stop_loss.absolute.enabled = True
+    bt_cfg.stop_loss.absolute.threshold = -0.10
+    bt_engine = AdaptiveRotationEngine(bt_cfg)
+    bt_dates, bt_prices = _build_synthetic_universe(n_symbols=4, n_bars=70, seed=41)
+    # Calm uptrend for ^GSPC / QQQ / ^VIX below peer assets so group_0 stays active
+    bt_prices["^GSPC"] = pd.Series(np.linspace(300.0, 310.0, 70), index=bt_dates, dtype=np.float64)
+    bt_prices["QQQ"] = pd.Series(np.linspace(250.0, 258.0, 70), index=bt_dates, dtype=np.float64)
+    bt_prices["^VIX"] = pd.Series(np.full(70, 15.0), index=bt_dates, dtype=np.float64)
+    bt_prices["SYM001"] = pd.Series(np.linspace(100.0, 180.0, 70), index=bt_dates, dtype=np.float64)
+    bt_prices["SYM002"] = pd.Series(np.linspace(100.0, 120.0, 70), index=bt_dates, dtype=np.float64)
+    bt_prices["SYM003"] = pd.Series(np.linspace(100.0, 115.0, 70), index=bt_dates, dtype=np.float64)
+    # SYM000 rises steadily through bar 60 (so group_0 is active), then drops 5% per bar on bars 61..63
+    bt_prices["SYM000"] = pd.Series(
+        np.concatenate([
+            np.linspace(80.0, 100.0, 61),
+            np.array([95.0, 90.0, 84.0, 80.0, 76.0, 72.0, 68.0, 64.0, 60.0]),
+        ]),
+        index=bt_dates,
+        dtype=np.float64,
+    )
+    # String-indexed Series must not crash run_backtest searchsorted
+    str_prices = {
+        sym: pd.Series(ser.to_numpy(), index=[d.strftime("%Y-%m-%d") for d in ser.index])
+        for sym, ser in bt_prices.items()
+    }
+    rebal_dates = bt_dates[60:64]
+    bt_res = bt_engine.run_backtest(str_prices, rebal_dates)
+    # Period 0 enters at 100.0, Period 1 (-5% to 95.0) no stop, Period 2 (-10% to 90.0) triggers absolute stop
+    assert bt_res[0]["weights"].get_weight("SYM000") > 0.0
+    assert bt_res[1]["audit"].risk["stops_triggered"] == 0
+    assert bt_res[2]["audit"].risk["stops_triggered"] == 1
+    assert bt_res[2]["audit"].risk["stopped_symbols"] == ["SYM000"]
+    # Continuing positions preserve original entry_date/entry_price and _current_positions matches final portfolio
+    cur_pos = bt_engine.get_current_positions()
+    assert set(cur_pos.keys()) == {"SYM002", "SYM003"}
+    assert cur_pos["SYM002"].entry_date == rebal_dates[0]
+    assert cur_pos["SYM003"].entry_date == rebal_dates[0]
+    # After period 1 (before stop), SYM000 keeps its original entry_date and entry_price=100.0 in _current_positions
+    bt_engine.run_backtest(str_prices, rebal_dates[:2])
+    cur_pos_p1 = bt_engine.get_current_positions()
+    assert cur_pos_p1["SYM000"].entry_date == rebal_dates[0]
+    assert cur_pos_p1["SYM000"].entry_price == pytest.approx(100.0)
+    assert cur_pos_p1["SYM000"].in_cooldown is False
+
+    # 3. _compute_lookback_requirements preserves ^GSPC/^VIX lookback when excess_return_benchmark matches them,
+    # and adds +1 to strong_signal return_lookback_weeks
+    cfg_lb = _make_multi_group_config()
+    cfg_lb.benchmark.excess_return_benchmark = "^GSPC"
+    cfg_lb.exception.strong_signal.enabled = True
+    cfg_lb.exception.strong_signal.return_lookback_weeks = 100
+    eng_lb = AdaptiveRotationEngine(cfg_lb)
+    base_lb, sym_lbs = eng_lb._compute_lookback_requirements()
+    assert base_lb >= 101
+    assert sym_lbs["^GSPC"] >= sym_lbs["QQQ"]
+    assert sym_lbs["^GSPC"] >= int(cfg_lb.market_regime.slow_regime.trend_ma_weeks)
+    cfg_lb.benchmark.excess_return_benchmark = "^VIX"
+    eng_lb_vix = AdaptiveRotationEngine(cfg_lb)
+    _, sym_lbs_vix = eng_lb_vix._compute_lookback_requirements()
+    assert sym_lbs_vix["^VIX"] >= int(cfg_lb.market_regime.slow_regime.volatility.vix_lookback_years) * 52
+
+    # 4. _dataframe_to_dict fast path must NOT absorb symbol=None rows into a valid symbol,
+    # and multi-symbol shared-calendar panels must produce exact aligned series
+    null_sym_df = pd.DataFrame(
+        {"date": ["2024-01-05", "2024-01-12"], "symbol": ["AAPL", None], "close": [100.0, 999.0]}
+    )
+    parsed_null = engine._dataframe_to_dict(null_sym_df)
+    assert list(parsed_null.keys()) == ["AAPL"]
+    assert list(parsed_null["AAPL"].values) == [100.0]
+
+    # Multi-symbol shared-calendar panel fast path
+    panel_rows = []
+    for sym in ("AAPL", "MSFT", "NVDA"):
+        panel_rows.append(
+            pd.DataFrame({"date": pd.date_range("2024-01-05", periods=5, freq="W-FRI"), "symbol": sym, "close": np.arange(5, dtype=float)})
+        )
+    panel_dict = engine._dataframe_to_dict(pd.concat(panel_rows, ignore_index=True))
+    assert set(panel_dict.keys()) == {"AAPL", "MSFT", "NVDA"}
+    assert all(len(s) == 5 for s in panel_dict.values())
+
+    # 5. pd.NaT timestamps are dropped cleanly in both _slice_prices_as_of and _dataframe_to_dict
+    nat_idx = pd.DatetimeIndex([pd.NaT, pd.Timestamp("2024-01-05"), pd.Timestamp("2024-01-12")])
+    nat_ser = pd.Series([999.0, 100.0, 101.0], index=nat_idx)
+    sliced_nat, cnt_nat, rng_nat = engine._slice_prices_as_of(
+        {"AAPL": nat_ser}, pd.Timestamp("2024-01-15"), {"AAPL"}
+    )
+    assert cnt_nat == 1
+    assert rng_nat == ("2024-01-05", "2024-01-12")
+    assert list(sliced_nat["AAPL"].values) == [100.0, 101.0]
+    assert sliced_nat["AAPL"].index.notna().all()
+
+    nat_df = pd.DataFrame(
+        {"date": [pd.NaT, pd.Timestamp("2024-01-12"), pd.Timestamp("2024-01-05")], "symbol": ["AAPL", "AAPL", "AAPL"], "close": [999.0, 101.0, 100.0]}
+    )
+    parsed_nat = engine._dataframe_to_dict(nat_df)
+    assert list(parsed_nat["AAPL"].values) == [100.0, 101.0]
+    assert parsed_nat["AAPL"].index.notna().all()
+
