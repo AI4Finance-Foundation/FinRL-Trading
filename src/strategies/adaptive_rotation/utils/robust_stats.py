@@ -61,11 +61,13 @@ def compute_mad(
         mad = (series - median).abs().median()
         return mad
     else:
-        # Compute rolling MAD
-        rolling_median = series.rolling(window=window, center=center).median()
-        deviations = (series - rolling_median).abs()
-        rolling_mad = deviations.rolling(window=window, center=center).median()
-        return rolling_mad
+        # Compute MAD directly within each rolling window:
+        # MAD(W_t) = median(|x_i - median(W_t)|) for x_i in W_t
+        def _window_mad(arr: np.ndarray) -> float:
+            med = np.median(arr)
+            return float(np.median(np.abs(arr - med)))
+
+        return series.rolling(window=window, center=center).apply(_window_mad, raw=True)
 
 
 def robust_zscore(
