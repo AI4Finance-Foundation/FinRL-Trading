@@ -251,6 +251,10 @@ def _enforce_portfolio_constraints_array(
         return np.zeros(n, dtype=np.float64)
 
     base_raw = np.where(np.isfinite(weights) & (weights > 0.0), weights, 0.0)
+    max_raw = float(base_raw.max())
+    if not (max_raw > 0.0):
+        return np.zeros(n, dtype=np.float64)
+    base_raw = base_raw / max_raw
     if float(base_raw.sum()) <= 0.0:
         return np.zeros(n, dtype=np.float64)
 
@@ -304,7 +308,7 @@ def _enforce_portfolio_constraints_array(
 
         group_headroom_rep = np.repeat(group_headroom, group_ends - group_starts)
         eligible_raw = np.where((active_mask > 0.0) & (group_headroom_rep > _TOL), base_raw, 0.0)
-        if float(eligible_raw.sum()) <= _TOL:
+        if float(eligible_raw.sum()) <= 0.0:
             break
 
         # Water-fill deficit across groups bounded by true effective group headroom
@@ -313,7 +317,7 @@ def _enforce_portfolio_constraints_array(
         g_add = np.zeros(n_groups, dtype=np.float64)
         rem_def = deficit
         for _ in range(n_groups):
-            avail = (g_cap_rem > _TOL) & (g_raw > _TOL)
+            avail = (g_cap_rem > _TOL) & (g_raw > 0.0)
             if not avail.any() or rem_def <= _TOL:
                 break
             sub = _waterfill_allocate_array(np.where(avail, g_raw, 0.0), rem_def, None)
@@ -362,6 +366,10 @@ def _enforce_shared_portfolio_constraints_array(
         return np.zeros(n_slots, dtype=np.float64)
 
     base_raw = np.where(np.isfinite(slot_raw) & (slot_raw > 0.0), slot_raw, 0.0)
+    max_raw = float(base_raw.max())
+    if not (max_raw > 0.0):
+        return np.zeros(n_slots, dtype=np.float64)
+    base_raw = base_raw / max_raw
     total_raw = float(base_raw.sum())
     if total_raw <= 0.0:
         return np.zeros(n_slots, dtype=np.float64)
@@ -462,7 +470,7 @@ def _enforce_shared_portfolio_constraints_array(
             g_add = np.zeros(n_groups, dtype=np.float64)
             rem_def = deficit
             for _ in range(n_groups):
-                avail = (g_cap_rem > _TOL) & (g_raw > _TOL)
+                avail = (g_cap_rem > _TOL) & (g_raw > 0.0)
                 if not avail.any() or rem_def <= _TOL:
                     break
                 sub = _waterfill_allocate_array(np.where(avail, g_raw, 0.0), rem_def, None)
@@ -1037,8 +1045,8 @@ def build_portfolio_weights(
                 if direct_vol > 0.0:
                     group_vols[g_idx] = direct_vol
                 elif v_max > 0.0:
-                    scaled_sum = sum(v / v_max for v in asset_vols_g if v > 0.0)
-                    group_vols[g_idx] = (scaled_sum / len(asset_vols_g)) * v_max
+                    valid_vols = [v / v_max for v in asset_vols_g if v > 0.0]
+                    group_vols[g_idx] = (sum(valid_vols) / len(valid_vols)) * v_max
         else:
             inv_vol_groups = [[0.0] * len(assets) for assets in group_assets_list]
 

@@ -614,3 +614,113 @@ def test_review_regressions_all_six_portfolio_builder_fixes():
     for sym in ("A1", "A2", "B1", "B2"):
         assert pw6b.weights[sym] == pytest.approx(0.25)
 
+
+def test_scale_invariant_constraints_and_valid_vol_mean():
+    """Verify constraint enforcement is scale-invariant for extreme raw weights and group vol averages only valid vols."""
+    from src.strategies.adaptive_rotation.portfolio_builder import (
+        _enforce_portfolio_constraints_array,
+        _enforce_shared_portfolio_constraints_array,
+    )
+
+    dt = pd.Timestamp("2024-06-28")
+
+    # 1. Tiny (1e-200) and huge (1e200) raw weights in disjoint and shared constraint enforcers
+    for scale in (1e-200, 1e200):
+        w_raw = np.array([3.0 * scale, 1.0 * scale, 1.0 * scale, 1.0 * scale], dtype=np.float64)
+        g_starts = np.array([0, 2], dtype=np.intp)
+        g_ends = np.array([2, 4], dtype=np.intp)
+        res = _enforce_portfolio_constraints_array(
+            w_raw,
+            g_starts,
+            g_ends,
+            True,
+            2,
+            target_budget=0.8,
+            max_weight=0.35,
+            max_group_weight=0.45,
+        )
+        assert np.isfinite(res).all()
+        assert res.sum() == pytest.approx(0.8)
+        assert res[0] == pytest.approx(0.3375)
+        assert res[1] == pytest.approx(0.1125)
+        assert res[2] + res[3] == pytest.approx(0.35)
+
+        slot_raw = np.array([3.0 * scale, 1.0 * scale, 1.0 * scale, 1.0 * scale], dtype=np.float64)
+        slot_to_u = np.array([0, 0, 1, 2], dtype=np.intp)
+        sg_starts = np.array([0, 2], dtype=np.intp)
+        sg_ends = np.array([2, 4], dtype=np.intp)
+        res_s = _enforce_shared_portfolio_constraints_array(
+            slot_raw,
+            slot_to_u,
+            3,
+            sg_starts,
+            sg_ends,
+            True,
+            2,
+            target_budget=0.8,
+            max_weight=0.35,
+            max_group_weight=0.50,
+        )
+        assert np.isfinite(res_s).all()
+        assert res_s.sum() == pytest.approx(0.8)
+        assert res_s[0] + res_s[1] == pytest.approx(0.35)
+        assert res_s[2] == pytest.approx(0.225)
+        assert res_s[3] == pytest.approx(0.225)
+
+        # Also hit max_group_weight on group 0 with 4 unique symbols at scale (1e-200 and 1e200)
+        res_g = _enforce_shared_portfolio_constraints_array(
+            np.array([2.0 * scale, 2.0 * scale, 1.0 * scale, 1.0 * scale], dtype=np.float64),
+            np.array([0, 1, 2, 3], dtype=np.intp),
+            4,
+            sg_starts,
+            sg_ends,
+            True,
+            2,
+            target_budget=0.8,
+            max_weight=0.35,
+            max_group_weight=0.50,
+        )
+        assert np.isfinite(res_g).all()
+        assert res_g.sum() == pytest.approx(0.8)
+        assert res_g[0] + res_g[1] == pytest.approx(0.50)
+        assert res_g[2] + res_g[3] == pytest.approx(0.30)
+
+    # Extreme dynamic range across groups: group 1's 1e-20 raw weight must still absorb deficit
+    w_dyn = np.array([2.0, 1.0, 1e-20], dtype=np.float64)
+    res_dyn = _enforce_portfolio_constraints_array(
+        w_dyn,
+        np.array([0, 2], dtype=np.intp),
+        np.array([2, 3], dtype=np.intp),
+        True,
+        2,
+        target_budget=0.8,
+        max_weight=0.35,
+        max_group_weight=0.50,
+    )
+    assert res_dyn[0] == pytest.approx(1.0 / 3.0)
+    assert res_dyn[1] == pytest.approx(1.0 / 6.0)
+    assert res_dyn[2] == pytest.approx(0.30)
+
+    # 2. Inverse-vol group vol calculation averages ONLY valid asset vols (ignores missing/invalid entries)
+    pw_valid = build_portfolio_weights(
+        active_groups=["g1", "g2"],
+        group_rankings={
+            "g1": _make_ranking("g1", ["A1", "A2", "A3_MISSING"], dt),
+            "g2": _make_ranking("g2", ["B1"], dt),
+        },
+        exception_symbols=[],
+        risk_budget=1.0,
+        regime_state="risk_on",
+        as_of_date=dt,
+        asset_volatilities={"A1": 0.20, "A2": 0.20, "B1": 0.20},
+        weighting_scheme="inverse_vol",
+    )
+    assert pw_valid.validate()
+    assert pw_valid.group_budgets["g1"] == pytest.approx(0.50)
+    assert pw_valid.group_budgets["g2"] == pytest.approx(0.50)
+    assert pw_valid.weights["A1"] == pytest.approx(0.25)
+    assert pw_valid.weights["A2"] == pytest.approx(0.25)
+    assert pw_valid.weights.get("A3_MISSING", 0.0) == pytest.approx(0.0)
+    assert pw_valid.weights["B1"] == pytest.approx(0.50)
+
+
