@@ -104,13 +104,14 @@ class WalkForwardResult:
     
     def summary(self) -> str:
         """Generate summary string"""
+        valid_pct = (self.valid_periods / self.total_periods * 100.0) if self.total_periods > 0 else 0.0
         lines = [
             "Walk-Forward Analysis Summary",
             "=" * 50,
             f"Start Date: {self.start_date.date()}",
             f"End Date: {self.end_date.date()}",
             f"Total Periods: {self.total_periods}",
-            f"Valid Periods: {self.valid_periods} ({self.valid_periods/self.total_periods*100:.1f}%)",
+            f"Valid Periods: {self.valid_periods} ({valid_pct:.1f}%)",
             f"Invalid Periods: {self.invalid_periods}",
             f"Config Hash: {self.config_hash[:16]}...",
         ]
@@ -224,8 +225,11 @@ class WalkForwardAnalyzer:
         if window_type not in ["expanding", "rolling"]:
             raise ValueError(f"Invalid window_type: {window_type}")
         
-        if window_type == "rolling" and rolling_window_size is None:
-            raise ValueError("rolling_window_size required for rolling window")
+        if window_type == "rolling":
+            if rolling_window_size is None:
+                raise ValueError("rolling_window_size required for rolling window")
+            if rolling_window_size < 1:
+                raise ValueError(f"rolling_window_size must be >= 1, got {rolling_window_size}")
         
         min_train_periods = min_train_periods or self.config.history.minimum_history_weeks
         
@@ -311,6 +315,7 @@ class WalkForwardAnalyzer:
                     "available_periods": available_periods,
                     "min_required_periods": min_train_periods,
                     "window_type": window_type,
+                    "rolling_window_size": rolling_window_size if window_type == "rolling" else None,
                 }
             )
             
@@ -358,10 +363,15 @@ class WalkForwardAnalyzer:
         if not period.is_valid:
             raise ValueError(f"Period {period.decision_date} is not valid (insufficient history)")
         
+        # Respect rolling window size from period metadata when caller does not override lookback_periods
+        effective_lookback = lookback_periods
+        if effective_lookback is None and period.metadata:
+            effective_lookback = period.metadata.get("rolling_window_size")
+
         # Get data as of decision_date
         train_data = self.preprocessor.get_data_as_of(
             as_of_date=period.decision_date,
-            lookback_periods=lookback_periods,
+            lookback_periods=effective_lookback,
         )
         
         return train_data
