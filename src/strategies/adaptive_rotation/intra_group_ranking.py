@@ -25,6 +25,22 @@ from .config_loader import AdaptiveRotationConfig
 _ZSCORE_WINDOW = 12
 _MAX_ZSCORE = 20.0
 _MIN_MAD_THRESHOLD = 1e-6
+_NUMERIC_DTYPES = frozenset(
+    np.dtype(t)
+    for t in (
+        "float64",
+        "float32",
+        "float16",
+        "int64",
+        "int32",
+        "int16",
+        "int8",
+        "uint64",
+        "uint32",
+        "uint16",
+        "uint8",
+    )
+)
 
 
 # ============================================================================
@@ -70,17 +86,24 @@ class GroupRankingResult:
 # Internal Fast-Path Helpers (Zero-Copy Tail Extraction & Vectorized Math)
 # ============================================================================
 
-def _extract_1d_series(series: pd.Series) -> Tuple[np.ndarray, int, pd.Index]:
-    """Extract underlying 1D array view, length, and Index with minimal overhead."""
-    mgr = series._mgr
-    blocks = mgr.blocks
-    if len(blocks) == 1:
-        blk = blocks[0]
-        vals = blk.values
-        if type(vals) is np.ndarray and vals.ndim == 1:
-            return vals, vals.shape[0], mgr.axes[0]
-    vals = series.to_numpy(copy=False)
-    return vals, len(vals), series.index
+def _extract_tail_float64(
+    series: pd.Series,
+    start: int = 0,
+) -> Tuple[np.ndarray, int, pd.Index]:
+    """Extract tail slice as 1D float64 ndarray, full length, and Index safely."""
+    mgr = getattr(series, "_mgr", None)
+    if mgr is not None:
+        blocks = getattr(mgr, "blocks", None)
+        axes = getattr(mgr, "axes", None)
+        if blocks is not None and axes is not None and len(blocks) == 1:
+            vals = getattr(blocks[0], "values", None)
+            if type(vals) is np.ndarray and vals.ndim == 1 and vals.dtype in _NUMERIC_DTYPES:
+                sl = vals[start:]
+                if sl.dtype != np.float64:
+                    sl = sl.astype(np.float64, copy=False)
+                return sl, vals.shape[0], axes[0]
+    sl = series.iloc[start:].to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+    return sl, len(series), series.index
 
 
 def _prepare_index_fingerprint(
@@ -204,17 +227,36 @@ def _rank_group_core(
 
     min_valid = lookback_periods * 0.8
 
-    g_vals, g_len, g_full_idx = _extract_1d_series(group_returns)
-    if g_vals.dtype != np.float64:
-        g_vals = g_vals.astype(np.float64, copy=False)
+    g_len = len(group_returns)
+    if g_len == 0:
+        scores = {
+            sym: AssetScore(
+                symbol=sym,
+                zscore=0.0,
+                residual_momentum=0.0,
+                rank=999,
+                is_valid=False,
+                lookback_periods=0,
+            )
+            for sym in unique_members
+        }
+        return scores, [], (
+            GroupRankingResult(group_name, scores, [], [], as_of_date)
+            if as_of_date is not None
+            else None
+        )
+
+    g_full_idx = group_returns.index
+    g_idx_unique = g_full_idx.is_unique
     g_start = g_len - lookback_periods if g_len > lookback_periods else 0
-    g_win = g_vals[g_start:]
+    g_win, _, _ = _extract_tail_float64(group_returns, g_start)
     n_w = len(g_win)
 
     g_fp_ready = False
     g_tail_asi8: Optional[np.ndarray] = None
     g_tail_range: Optional[Tuple[int, int, int]] = None
     g_win_idx: Optional[pd.Index] = None
+    g_win_ser: Optional[pd.Series] = None
 
     if a_buf is None or a_buf.shape[0] < m_count or a_buf.shape[1] < max(n_w, 1):
         cols = max(n_w, 1)
@@ -229,6 +271,7 @@ def _rank_group_core(
 
     np_ndarray = np.ndarray
     np_float64 = np.float64
+    numeric_dtypes = _NUMERIC_DTYPES
     np_subtract = np.subtract
     np_add = np.add
     np_isfinite = np.isfinite
@@ -239,6 +282,7 @@ def _rank_group_core(
     aligned_syms: List[Optional[str]] = [None] * m_count
     aligned_rows = 0
     misaligned = None
+    non_unique = None
 
     for sym in unique_members:
         s = asset_returns_dict.get(sym)
@@ -252,24 +296,24 @@ def _rank_group_core(
             )
             continue
 
-        mgr = s._mgr
-        blks = mgr.blocks
-        if len(blks) == 1:
-            blk = blks[0]
-            vals = blk.values
-            if type(vals) is np_ndarray and vals.ndim == 1:
-                slen = vals.shape[0]
-                s_idx = mgr.axes[0]
-            else:
-                vals = s.to_numpy(copy=False)
-                slen = len(vals)
-                s_idx = s.index
-        else:
-            vals = s.to_numpy(copy=False)
-            slen = len(vals)
+        mgr = getattr(s, "_mgr", None)
+        s_idx: Optional[pd.Index] = None
+        slen = 0
+        vals_1d: Optional[np.ndarray] = None
+        if mgr is not None:
+            blks = getattr(mgr, "blocks", None)
+            axes = getattr(mgr, "axes", None)
+            if blks is not None and axes is not None and len(blks) == 1:
+                raw_vals = getattr(blks[0], "values", None)
+                if type(raw_vals) is np_ndarray and raw_vals.ndim == 1 and raw_vals.dtype in numeric_dtypes:
+                    vals_1d = raw_vals
+                    slen = raw_vals.shape[0]
+                    s_idx = axes[0]
+        if vals_1d is None:
             s_idx = s.index
+            slen = len(s)
 
-        if slen == 0 or n_w == 0:
+        if slen == 0:
             scores[sym] = AssetScore(
                 symbol=sym,
                 zscore=0.0,
@@ -280,8 +324,19 @@ def _rank_group_core(
             )
             continue
 
+        s_unique = (g_idx_unique and s_idx.is_unique) if (s_idx is not g_full_idx) else g_idx_unique
+        if not s_unique:
+            if non_unique is None:
+                non_unique = []
+            non_unique.append((sym, s))
+            continue
+
         s_start = slen - lookback_periods if slen > lookback_periods else 0
-        arr = vals[s_start:] if vals.dtype == np_float64 else vals[s_start:].astype(np_float64, copy=False)
+        if vals_1d is not None:
+            sl = vals_1d[s_start:]
+            arr = sl if sl.dtype == np_float64 else sl.astype(np_float64, copy=False)
+        else:
+            arr = s.iloc[s_start:].to_numpy(dtype=np_float64, na_value=np.nan, copy=False)
 
         if s_idx is g_full_idx and slen == g_len:
             a_buf[aligned_rows, :n_w] = arr
@@ -345,6 +400,10 @@ def _rank_group_core(
             aligned_rows = keep
             fast_rows = keep
     elif aligned_rows > 0:
+        a_sub = a_buf[:aligned_rows, :n_w]
+        res_sub = res_buf[:aligned_rows, :n_w]
+        np_subtract(a_sub, g_win, out=res_sub)
+        row_counts = np_isfinite(res_sub).sum(axis=1)
         for r_i in range(aligned_rows):
             sym = aligned_syms[r_i]
             scores[sym] = AssetScore(
@@ -353,7 +412,7 @@ def _rank_group_core(
                 residual_momentum=0.0,
                 rank=999,
                 is_valid=False,
-                lookback_periods=n_w,
+                lookback_periods=int(row_counts[r_i]),
             )
 
     if fast_rows > 0:
@@ -443,7 +502,7 @@ def _rank_group_core(
         for sym, a_c, s_idx in misaligned:
             if s_idx is None:
                 zv, res_mom, a_cum, g_cum_v, n_valid = _score_pair_arrays(a_c, g_win, robust)
-                if zv is None or n_valid < min_valid:
+                if zv is None or not np_isfinite(zv) or n_valid < min_valid:
                     scores[sym] = AssetScore(
                         symbol=sym,
                         zscore=0.0,
@@ -465,15 +524,11 @@ def _rank_group_core(
                     )
                     valid_pairs.append((sym, zv))
             else:
-                if g_win_idx is None:
+                if g_win_ser is None:
                     g_win_idx = g_full_idx[g_start:]
+                    g_win_ser = pd.Series(g_win, index=g_win_idx, dtype=np.float64)
                 s_ser = pd.Series(a_c, index=s_idx, dtype=np.float64)
-                if not s_idx.is_unique:
-                    s_ser = s_ser[~s_idx.duplicated(keep="last")]
-                g_ser = pd.Series(g_win, index=g_win_idx, dtype=np.float64)
-                if not g_win_idx.is_unique:
-                    g_ser = g_ser[~g_win_idx.duplicated(keep="last")]
-                common = s_ser.index.intersection(g_ser.index)
+                common = s_idx.intersection(g_win_idx)
                 if len(common) == 0:
                     scores[sym] = AssetScore(
                         symbol=sym,
@@ -484,8 +539,8 @@ def _rank_group_core(
                         lookback_periods=0,
                     )
                     continue
-                a_al = s_ser.loc[common].to_numpy(dtype=np.float64, copy=False)
-                g_al = g_ser.loc[common].to_numpy(dtype=np.float64, copy=False)
+                a_al = s_ser.loc[common].to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+                g_al = g_win_ser.loc[common].to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
                 res_al = a_al - g_al
                 n_common_valid = int(np_isfinite(res_al).sum())
                 if n_common_valid < min_valid or n_common_valid == 0:
@@ -499,7 +554,7 @@ def _rank_group_core(
                     )
                     continue
                 zv, res_mom, a_cum, g_cum_v, n_valid = _score_pair_arrays(a_al, g_al, robust)
-                if zv is None or n_valid < min_valid:
+                if zv is None or not np_isfinite(zv) or n_valid < min_valid:
                     scores[sym] = AssetScore(
                         symbol=sym,
                         zscore=0.0,
@@ -520,6 +575,68 @@ def _rank_group_core(
                         lookback_periods=n_valid,
                     )
                     valid_pairs.append((sym, zv))
+
+    if non_unique is not None:
+        g_clean_full = (
+            group_returns
+            if g_idx_unique
+            else group_returns[~g_full_idx.duplicated(keep="last")]
+        )
+        g_win_ser = g_clean_full.tail(lookback_periods)
+        for sym, s in non_unique:
+            s_idx = s.index
+            if s_idx.is_unique:
+                s_start = len(s) - lookback_periods if len(s) > lookback_periods else 0
+                s_ser = s.iloc[s_start:]
+            else:
+                s_ser = s[~s_idx.duplicated(keep="last")].tail(lookback_periods)
+            common = s_ser.index.intersection(g_win_ser.index)
+            if len(common) == 0:
+                scores[sym] = AssetScore(
+                    symbol=sym,
+                    zscore=0.0,
+                    residual_momentum=0.0,
+                    rank=999,
+                    is_valid=False,
+                    lookback_periods=0,
+                )
+                continue
+            a_al = s_ser.loc[common].to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+            g_al = g_win_ser.loc[common].to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+            res_al = a_al - g_al
+            n_common_valid = int(np_isfinite(res_al).sum())
+            if n_common_valid < min_valid or n_common_valid == 0:
+                scores[sym] = AssetScore(
+                    symbol=sym,
+                    zscore=0.0,
+                    residual_momentum=0.0,
+                    rank=999,
+                    is_valid=False,
+                    lookback_periods=n_common_valid,
+                )
+                continue
+            zv, res_mom, a_cum, g_cum_v, n_valid = _score_pair_arrays(a_al, g_al, robust)
+            if zv is None or not np_isfinite(zv) or n_valid < min_valid:
+                scores[sym] = AssetScore(
+                    symbol=sym,
+                    zscore=0.0,
+                    residual_momentum=0.0,
+                    rank=999,
+                    is_valid=False,
+                    lookback_periods=n_valid,
+                )
+            else:
+                scores[sym] = AssetScore(
+                    symbol=sym,
+                    zscore=zv,
+                    residual_momentum=res_mom,
+                    rank=0,
+                    is_valid=True,
+                    asset_return=a_cum,
+                    group_return=g_cum_v,
+                    lookback_periods=n_valid,
+                )
+                valid_pairs.append((sym, zv))
 
     if not valid_pairs:
         return scores, [], (
@@ -624,7 +741,7 @@ def compute_residual_momentum(
     if lookback_periods is not None:
         residual = residual.tail(lookback_periods)
 
-    vals = residual.to_numpy(dtype=np.float64, copy=False)
+    vals = residual.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
     valid = vals[np.isfinite(vals)]
     if len(valid) == 0:
         return 0.0
@@ -666,7 +783,9 @@ def compute_asset_score(
         ... )
         >>> print(f"AAPL Z-score: {score.zscore:.2f}")
     """
-    if lookback_periods <= 0 or len(asset_returns) == 0 or len(group_returns) == 0:
+    a_len = len(asset_returns)
+    g_len = len(group_returns)
+    if lookback_periods <= 0 or a_len == 0 or g_len == 0:
         return AssetScore(
             symbol=symbol,
             zscore=0.0,
@@ -676,26 +795,27 @@ def compute_asset_score(
             lookback_periods=0,
         )
 
-    a_vals, a_len, a_idx = _extract_1d_series(asset_returns)
-    g_vals, g_len, g_idx = _extract_1d_series(group_returns)
+    a_idx = asset_returns.index
+    g_idx = group_returns.index
     a_start = a_len - lookback_periods if a_len > lookback_periods else 0
     g_start = g_len - lookback_periods if g_len > lookback_periods else 0
 
-    a_win = a_vals[a_start:] if a_vals.dtype == np.float64 else a_vals[a_start:].astype(np.float64, copy=False)
-    g_win = g_vals[g_start:] if g_vals.dtype == np.float64 else g_vals[g_start:].astype(np.float64, copy=False)
-
-    if a_idx.is_unique and g_idx.is_unique and (a_idx[a_start:].equals(g_idx[g_start:])):
-        a_aligned = a_win
-        g_aligned = g_win
+    a_unique = a_idx.is_unique
+    g_unique = g_idx.is_unique
+    if a_unique and g_unique and (
+        (a_idx is g_idx and a_len == g_len) or a_idx[a_start:].equals(g_idx[g_start:])
+    ):
+        a_aligned, _, _ = _extract_tail_float64(asset_returns, a_start)
+        g_aligned, _, _ = _extract_tail_float64(group_returns, g_start)
     else:
         a_ser = (
             asset_returns.iloc[a_start:]
-            if a_idx.is_unique
+            if a_unique
             else asset_returns[~a_idx.duplicated(keep="last")].tail(lookback_periods)
         )
         g_ser = (
             group_returns.iloc[g_start:]
-            if g_idx.is_unique
+            if g_unique
             else group_returns[~g_idx.duplicated(keep="last")].tail(lookback_periods)
         )
         common_dates = a_ser.index.intersection(g_ser.index)
@@ -708,8 +828,8 @@ def compute_asset_score(
                 is_valid=False,
                 lookback_periods=0,
             )
-        a_aligned = a_ser.loc[common_dates].to_numpy(dtype=np.float64, copy=False)
-        g_aligned = g_ser.loc[common_dates].to_numpy(dtype=np.float64, copy=False)
+        a_aligned = a_ser.loc[common_dates].to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+        g_aligned = g_ser.loc[common_dates].to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
 
     res = a_aligned - g_aligned
     n_valid = int(np.isfinite(res).sum())
@@ -897,12 +1017,26 @@ class IntraGroupRanker:
             ...     top_n=2
             ... )
         """
-        if not active_groups or self.lookback_weeks <= 0:
-            return {
-                gn: GroupRankingResult(gn, {}, [], [], as_of_date)
-                for gn in active_groups
-                if gn in group_returns_dict and gn in group_members_dict
-            }
+        if not active_groups:
+            return {}
+
+        if self.lookback_weeks <= 0:
+            results: Dict[str, GroupRankingResult] = {}
+            for gn in active_groups:
+                if gn in group_returns_dict and gn in group_members_dict:
+                    unique_members = list(dict.fromkeys(group_members_dict[gn]))
+                    scores = {
+                        sym: AssetScore(
+                            symbol=sym,
+                            zscore=0.0,
+                            residual_momentum=0.0,
+                            rank=999,
+                            is_valid=False,
+                        )
+                        for sym in unique_members
+                    }
+                    results[gn] = GroupRankingResult(gn, scores, [], [], as_of_date)
+            return results
 
         max_group_size = 0
         for gn in active_groups:

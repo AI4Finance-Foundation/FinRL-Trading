@@ -211,3 +211,187 @@ def test_exact_equivalence_rank_multiple_groups_shared_distinct_and_mixed():
                 assert got.top_n_assets == exp_ranked[:3]
                 for r, sym in enumerate(exp_ranked, start=1):
                     assert got.asset_scores[sym].rank == r
+
+
+def test_duplicate_timestamps_equivalence_shared_and_misaligned():
+    """_rank_group_core and compute_asset_score match identically on duplicate timestamps."""
+    rng = np.random.default_rng(314)
+    base_dates = pd.bdate_range("2024-01-02", periods=15)
+
+    # Case 1: 15 raw rows with 3 duplicates inside the trailing 12 raw rows (12 unique dates total)
+    shared_dup_idx = pd.DatetimeIndex(
+        list(base_dates[:10]) + [base_dates[10], base_dates[10], base_dates[11], base_dates[12], base_dates[13]]
+    )
+    assert len(shared_dup_idx) == 15
+    assert not shared_dup_idx.is_unique
+
+    # Case 2: 20 raw rows with duplicates inside trailing 12 raw rows (> 12 unique dates total)
+    long_dates = pd.bdate_range("2024-01-02", periods=18)
+    long_dup_idx = pd.DatetimeIndex(
+        list(long_dates[:12])
+        + [
+            long_dates[12],
+            long_dates[12],
+            long_dates[13],
+            long_dates[14],
+            long_dates[15],
+            long_dates[16],
+            long_dates[16],
+            long_dates[17],
+        ]
+    )
+
+    for dates_idx in (shared_dup_idx, long_dup_idx):
+        n = len(dates_idx)
+        g_vals = rng.normal(0.002, 0.01, n)
+        a_vals = rng.normal(0.006, 0.015, n)
+        b_vals = rng.normal(-0.002, 0.012, n)
+
+        # Put distinct earlier duplicate values so keep="last" is verified
+        dup_positions = np.where(dates_idx.duplicated(keep="last"))[0]
+        a_vals[dup_positions] = 0.99
+        g_vals[dup_positions] = -0.99
+
+        grp = pd.Series(g_vals, index=dates_idx)
+        asset_dict = {
+            "A": pd.Series(a_vals, index=dates_idx),
+            "B": pd.Series(b_vals, index=dates_idx),
+        }
+        # Distinct DatetimeIndex objects with identical timestamps
+        asset_dict_distinct = {
+            "A": pd.Series(a_vals, index=pd.DatetimeIndex(dates_idx._values, name="a")),
+            "B": pd.Series(b_vals, index=pd.DatetimeIndex(dates_idx._values, name="b")),
+        }
+
+        for robust in (True, False):
+            ranker = IntraGroupRanker(lookback_weeks=12, robust=robust)
+            for d in (asset_dict, asset_dict_distinct):
+                res_single = ranker.rank_group(d, grp, "g", ["A", "B"], dates_idx[-1], top_n=2)
+                res_multi = ranker.rank_multiple_groups(
+                    d, {"g": grp}, {"g": ["A", "B"]}, ["g"], dates_idx[-1], top_n=2
+                )["g"]
+                scores_vec, _ = rank_assets_in_group(d, grp, ["A", "B"], 12, top_n=2, robust=robust)
+
+                for sym in ("A", "B"):
+                    sc_ref = compute_asset_score(d[sym], grp, sym, lookback_periods=12, robust=robust)
+                    assert sc_ref.is_valid is True
+                    assert sc_ref.lookback_periods == 12
+                    for sc_other in (res_single.asset_scores[sym], res_multi.asset_scores[sym], scores_vec[sym]):
+                        assert sc_other.is_valid == sc_ref.is_valid
+                        assert sc_other.lookback_periods == sc_ref.lookback_periods
+                        assert sc_other.zscore == pytest.approx(sc_ref.zscore, rel=1e-12, abs=1e-12)
+                        assert sc_other.residual_momentum == pytest.approx(sc_ref.residual_momentum, rel=1e-12, abs=1e-12)
+                        assert sc_other.asset_return == pytest.approx(sc_ref.asset_return, rel=1e-12, abs=1e-12)
+                        assert sc_other.group_return == pytest.approx(sc_ref.group_return, rel=1e-12, abs=1e-12)
+
+    # Case 3: Misaligned duplicate timestamps (asset dup + group unique, asset unique + group dup, both dup)
+    u_dates = pd.bdate_range("2024-01-02", periods=20)
+    a_dup_idx = pd.DatetimeIndex(list(u_dates[:14]) + [u_dates[14], u_dates[14], u_dates[15], u_dates[16], u_dates[17]])
+    g_dup_idx = pd.DatetimeIndex(list(u_dates[:13]) + [u_dates[13], u_dates[14], u_dates[15], u_dates[16], u_dates[17]])
+    s_a_dup = pd.Series(rng.normal(0.005, 0.015, len(a_dup_idx)), index=a_dup_idx)
+    s_a_uniq = pd.Series(rng.normal(0.005, 0.015, len(u_dates)), index=u_dates)
+    g_uniq = pd.Series(rng.normal(0.001, 0.01, len(u_dates)), index=u_dates)
+    g_dup = pd.Series(rng.normal(0.001, 0.01, len(g_dup_idx)), index=g_dup_idx)
+
+    for a_ser, g_ser in ((s_a_dup, g_uniq), (s_a_uniq, g_dup), (s_a_dup, g_dup)):
+        for robust in (True, False):
+            ranker = IntraGroupRanker(lookback_weeks=12, robust=robust)
+            sc_ref = compute_asset_score(a_ser, g_ser, "A", lookback_periods=12, robust=robust)
+            res_single = ranker.rank_group({"A": a_ser}, g_ser, "g", ["A"], u_dates[-1], top_n=1)
+            res_multi = ranker.rank_multiple_groups(
+                {"A": a_ser}, {"g": g_ser}, {"g": ["A"]}, ["g"], u_dates[-1], top_n=1
+            )["g"]
+            scores_vec, _ = rank_assets_in_group({"A": a_ser}, g_ser, ["A"], 12, top_n=1, robust=robust)
+
+            exp_common = len(
+                a_ser[~a_ser.index.duplicated(keep="last")]
+                .tail(12)
+                .index.intersection(g_ser[~g_ser.index.duplicated(keep="last")].tail(12).index)
+            )
+            assert sc_ref.is_valid is True
+            assert sc_ref.lookback_periods == exp_common
+            for sc_other in (res_single.asset_scores["A"], res_multi.asset_scores["A"], scores_vec["A"]):
+                assert sc_other.is_valid == sc_ref.is_valid
+                assert sc_other.lookback_periods == sc_ref.lookback_periods
+                assert sc_other.zscore == pytest.approx(sc_ref.zscore, rel=1e-12, abs=1e-12)
+                assert sc_other.residual_momentum == pytest.approx(sc_ref.residual_momentum, rel=1e-12, abs=1e-12)
+
+
+def test_consistency_non_positive_lookback_short_nan_slice_and_nullable_dtypes():
+    """Verify lookback<=0 in rank_multiple_groups, short NaN slice counts, and nullable Float64/Int64 with pd.NA."""
+    dates = pd.bdate_range("2024-01-02", periods=20)
+    rng = np.random.default_rng(77)
+    grp = pd.Series(rng.normal(0.001, 0.01, 20), index=dates)
+    a = pd.Series(rng.normal(0.004, 0.012, 20), index=dates)
+    b = pd.Series(rng.normal(-0.003, 0.012, 20), index=dates)
+
+    # rank_multiple_groups with lookback_weeks <= 0 matches rank_group (populates invalid scores)
+    for bad_lb in (0, -4):
+        ranker = IntraGroupRanker(lookback_weeks=bad_lb)
+        single = ranker.rank_group({"A": a, "B": b}, grp, "g", ["A", "A", "B", "MISSING"], dates[-1], top_n=2)
+        multi = ranker.rank_multiple_groups(
+            {"A": a, "B": b}, {"g": grp}, {"g": ["A", "A", "B", "MISSING"]}, ["g"], dates[-1], top_n=2
+        )["g"]
+        assert set(single.asset_scores.keys()) == {"A", "B", "MISSING"}
+        assert set(multi.asset_scores.keys()) == {"A", "B", "MISSING"}
+        for sym in ("A", "B", "MISSING"):
+            assert single.asset_scores[sym] == multi.asset_scores[sym]
+            assert multi.asset_scores[sym].is_valid is False
+            assert multi.asset_scores[sym].rank == 999
+
+    # Short aligned slice (< 0.8 * lookback) containing NaNs reports n_valid, matching compute_asset_score
+    short_dates = dates[:8]
+    short_grp = pd.Series(np.linspace(0.001, 0.008, 8), index=short_dates)
+    short_a = pd.Series([0.01, np.nan, 0.02, np.nan, 0.015, np.nan, 0.02, 0.01], index=short_dates)
+    sc_short = compute_asset_score(short_a, short_grp, "SHORT", lookback_periods=12, robust=True)
+    vec_scores, _ = rank_assets_in_group({"SHORT": short_a}, short_grp, ["SHORT"], 12, robust=True)
+    assert sc_short.is_valid is False
+    assert sc_short.lookback_periods == 5
+    assert vec_scores["SHORT"].lookback_periods == 5
+
+    # Pandas nullable Float64 and Int64 Series containing pd.NA work cleanly on both aligned & misaligned paths
+    for dtype in ("Float64", "Int64"):
+        g_na = pd.Series(np.arange(100, 120), index=dates, dtype=dtype)
+        g_na.iloc[-4] = pd.NA
+        a_na = pd.Series(np.arange(110, 130), index=dates, dtype=dtype)
+        a_na.iloc[-6] = pd.NA
+        # Equivalent float64 series
+        g_f64 = g_na.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+        a_f64 = a_na.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+        g_ref = pd.Series(g_f64, index=dates)
+        a_ref = pd.Series(a_f64, index=dates)
+
+        # Aligned fast path
+        sc_got = compute_asset_score(a_na, g_na, "NA_AL", lookback_periods=12, robust=True)
+        sc_exp = compute_asset_score(a_ref, g_ref, "NA_AL", lookback_periods=12, robust=True)
+        assert sc_got.is_valid == sc_exp.is_valid
+        assert sc_got.lookback_periods == sc_exp.lookback_periods
+        assert sc_got.zscore == pytest.approx(sc_exp.zscore, rel=1e-12, abs=1e-12)
+        assert sc_got.residual_momentum == pytest.approx(sc_exp.residual_momentum, rel=1e-12, abs=1e-12)
+
+        vec_scores, _ = rank_assets_in_group({"NA_AL": a_na}, g_na, ["NA_AL"], 12, robust=True)
+        assert vec_scores["NA_AL"].is_valid == sc_exp.is_valid
+        assert vec_scores["NA_AL"].lookback_periods == sc_exp.lookback_periods
+        assert vec_scores["NA_AL"].zscore == pytest.approx(sc_exp.zscore, rel=1e-12, abs=1e-12)
+
+        # Misaligned fallback path with pd.NA
+        sc_mis_got = compute_asset_score(a_na.iloc[:-1], g_na, "NA_MIS", lookback_periods=12, robust=True)
+        sc_mis_exp = compute_asset_score(a_ref.iloc[:-1], g_ref, "NA_MIS", lookback_periods=12, robust=True)
+        vec_mis, _ = rank_assets_in_group({"NA_MIS": a_na.iloc[:-1]}, g_na, ["NA_MIS"], 12, robust=True)
+        assert sc_mis_got.is_valid == sc_mis_exp.is_valid
+        assert vec_mis["NA_MIS"].lookback_periods == sc_mis_exp.lookback_periods
+        assert vec_mis["NA_MIS"].zscore == pytest.approx(sc_mis_exp.zscore, rel=1e-12, abs=1e-12)
+
+        # compute_residual_momentum with pd.NA
+        mom_na = compute_residual_momentum(a_na, g_na, lookback_periods=12)
+        mom_ref = compute_residual_momentum(a_ref, g_ref, lookback_periods=12)
+        assert mom_na == pytest.approx(mom_ref, rel=1e-12, abs=1e-12)
+
+    # Object-dtype Series containing pd.NA (where _mgr.blocks[0].values is an object ndarray)
+    obj_a = pd.Series([0.01, pd.NA, 0.02, 0.015, 0.03], index=dates[:5], dtype=object)
+    obj_g = pd.Series([0.005, 0.006, 0.01, 0.01, 0.012], index=dates[:5], dtype=object)
+    sc_obj = compute_asset_score(obj_a, obj_g, "OBJ", lookback_periods=5, robust=True)
+    vec_obj, _ = rank_assets_in_group({"OBJ": obj_a}, obj_g, ["OBJ"], 5, robust=True)
+    assert sc_obj.is_valid is True
+    assert sc_obj.lookback_periods == 4
+    assert vec_obj["OBJ"].zscore == pytest.approx(sc_obj.zscore, rel=1e-12, abs=1e-12)
