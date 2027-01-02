@@ -38,9 +38,13 @@ BatchDateLike = Union[pd.DatetimeIndex, pd.Series, np.ndarray, Sequence[DateLike
 
 _VALID_INCLUSIVE = frozenset(("both", "left", "right", "neither"))
 _VALID_ALIGN_METHODS = frozenset(("forward", "backward", "nearest"))
+_EPOCH_ORDINAL = _date(1970, 1, 1).toordinal()
 _EPOCH = pd.Timestamp("1970-01-01")
 _MIN_CALENDAR_DATE = pd.Timestamp("1900-01-01")
 _MAX_CALENDAR_DATE = pd.Timestamp("2261-12-31")
+_NS_PER_DAY = 86_400_000_000_000
+_MIN_CALENDAR_DAY = _MIN_CALENDAR_DATE.toordinal() - _EPOCH_ORDINAL
+_MAX_CALENDAR_DAY = _MAX_CALENDAR_DATE.toordinal() - _EPOCH_ORDINAL
 _INITIAL_PAD_DAYS = 14
 _MAX_EXPANSIONS = 12
 
@@ -144,15 +148,17 @@ def _validate_align_method(method: str) -> str:
     return method
 
 
-_NS_PER_DAY = 86_400_000_000_000
-
-
 def _timestamp_to_epoch_day(ts: pd.Timestamp) -> int:
     """Convert a tz-naive midnight pd.Timestamp to integer Unix epoch days."""
     try:
         return ts.as_unit("ns").value // _NS_PER_DAY
-    except (OverflowError, ValueError):
-        return (ts - _EPOCH).days
+    except (OverflowError, ValueError, pd.errors.OutOfBoundsDatetime):
+        return ts.toordinal() - _EPOCH_ORDINAL
+
+
+def _epoch_day_to_timestamp(day: int) -> pd.Timestamp:
+    """Convert integer Unix epoch day to a tz-naive midnight pd.Timestamp without Timedelta."""
+    return pd.Timestamp(_date.fromordinal(_EPOCH_ORDINAL + day))
 
 
 def _datetime_index_to_days(idx: pd.DatetimeIndex) -> np.ndarray:
@@ -706,21 +712,27 @@ def get_next_trading_day(
         return calendar_index.get_next_trading_day(date, n_days=n)
 
     target = _normalize_date(date)
-    if target >= _MAX_CALENDAR_DATE:
+    target_day = _timestamp_to_epoch_day(target)
+    if target_day >= _MAX_CALENDAR_DAY:
         raise IndexError(f"Not enough future trading days. Need {n}, found 0")
 
-    start_ts = target + pd.Timedelta(days=1)
-    max_span = (_MAX_CALENDAR_DATE - target).days
+    start_ts = _epoch_day_to_timestamp(target_day + 1)
+    max_span = _MAX_CALENDAR_DAY - target_day
     span = max(_INITIAL_PAD_DAYS, n * 2 + 10)
     prev_len = -1
 
     for _ in range(_MAX_EXPANSIONS):
         clamped = min(span, max_span)
-        end_ts = _MAX_CALENDAR_DATE if clamped >= max_span else target + pd.Timedelta(days=clamped)
+        end_day = target_day + clamped
+        end_ts = (
+            _MAX_CALENDAR_DATE
+            if end_day >= _MAX_CALENDAR_DAY
+            else _epoch_day_to_timestamp(end_day)
+        )
         trading_days = _get_valid_days_index(start_ts, end_ts, exchange)
         if len(trading_days) >= n:
             return trading_days[n - 1]
-        if end_ts >= _MAX_CALENDAR_DATE or (
+        if end_day >= _MAX_CALENDAR_DAY or (
             len(trading_days) == prev_len and span > 365 * 10
         ):
             break
@@ -748,21 +760,27 @@ def get_previous_trading_day(
         return calendar_index.get_previous_trading_day(date, n_days=n)
 
     target = _normalize_date(date)
-    if target <= _MIN_CALENDAR_DATE:
+    target_day = _timestamp_to_epoch_day(target)
+    if target_day <= _MIN_CALENDAR_DAY:
         raise IndexError(f"Not enough past trading days. Need {n}, found 0")
 
-    end_ts = target - pd.Timedelta(days=1)
-    max_span = (target - _MIN_CALENDAR_DATE).days
+    end_ts = _epoch_day_to_timestamp(target_day - 1)
+    max_span = target_day - _MIN_CALENDAR_DAY
     span = max(_INITIAL_PAD_DAYS, n * 2 + 10)
     prev_len = -1
 
     for _ in range(_MAX_EXPANSIONS):
         clamped = min(span, max_span)
-        start_ts = _MIN_CALENDAR_DATE if clamped >= max_span else target - pd.Timedelta(days=clamped)
+        start_day = target_day - clamped
+        start_ts = (
+            _MIN_CALENDAR_DATE
+            if start_day <= _MIN_CALENDAR_DAY
+            else _epoch_day_to_timestamp(start_day)
+        )
         trading_days = _get_valid_days_index(start_ts, end_ts, exchange)
         if len(trading_days) >= n:
             return trading_days[-n]
-        if start_ts <= _MIN_CALENDAR_DATE or (
+        if start_day <= _MIN_CALENDAR_DAY or (
             len(trading_days) == prev_len and span > 365 * 10
         ):
             break
@@ -798,15 +816,25 @@ def align_to_trading_day(
 
     target = _normalize_date(date)
     target_day = _timestamp_to_epoch_day(target)
-    max_back = (target - _MIN_CALENDAR_DATE).days
-    max_fwd = (_MAX_CALENDAR_DATE - target).days
+    max_back = max(0, target_day - _MIN_CALENDAR_DAY)
+    max_fwd = max(0, _MAX_CALENDAR_DAY - target_day)
     pad = _INITIAL_PAD_DAYS
 
     for _ in range(_MAX_EXPANSIONS):
         back_days = min(pad, max_back)
         fwd_days = min(pad, max_fwd)
-        start_ts = _MIN_CALENDAR_DATE if back_days >= max_back else target - pd.Timedelta(days=back_days)
-        end_ts = _MAX_CALENDAR_DATE if fwd_days >= max_fwd else target + pd.Timedelta(days=fwd_days)
+        start_day = target_day - back_days
+        end_day = target_day + fwd_days
+        start_ts = (
+            _MIN_CALENDAR_DATE
+            if start_day <= _MIN_CALENDAR_DAY
+            else _epoch_day_to_timestamp(start_day)
+        )
+        end_ts = (
+            _MAX_CALENDAR_DATE
+            if end_day >= _MAX_CALENDAR_DAY
+            else _epoch_day_to_timestamp(end_day)
+        )
         trading_days = _get_valid_days_index(start_ts, end_ts, exchange)
 
         if len(trading_days) > 0:
@@ -832,12 +860,12 @@ def align_to_trading_day(
                     if (nxt - target_day) <= (target_day - prv):
                         return trading_days[pos]
                     return trading_days[pos - 1]
-                if has_next and start_ts <= _MIN_CALENDAR_DATE:
+                if has_next and start_day <= _MIN_CALENDAR_DAY:
                     return trading_days[pos]
-                if has_prev and end_ts >= _MAX_CALENDAR_DATE:
+                if has_prev and end_day >= _MAX_CALENDAR_DAY:
                     return trading_days[pos - 1]
 
-        if start_ts <= _MIN_CALENDAR_DATE and end_ts >= _MAX_CALENDAR_DATE:
+        if start_day <= _MIN_CALENDAR_DAY and end_day >= _MAX_CALENDAR_DAY:
             break
         if pad >= 365 * 20:
             break

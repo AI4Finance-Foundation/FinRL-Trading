@@ -377,3 +377,44 @@ def test_review_regressions_tz_series_nearest_bounds_overflow_and_adhoc():
         cu.mcal.get_calendar = orig_get_cal
         cu._get_exchange_rules.cache_clear()
 
+
+def test_review_regression_ns_unit_timestamps_and_large_span_no_overflow():
+    # unit="ns" timestamps far from 1970-01-01 must never raise OutOfBoundsTimedelta
+    ts_1950 = TradingCalendarIndex.from_trading_days(["1950-01-02"]).trading_days[0]
+    assert ts_1950 == pd.Timestamp("1950-01-02")
+    assert get_next_trading_day(ts_1950, n_days=1) == pd.Timestamp("1950-01-03")
+    assert get_previous_trading_day(ts_1950, n_days=1) == pd.Timestamp("1949-12-31")
+    assert align_to_trading_day(ts_1950, method="forward") == pd.Timestamp("1950-01-03")
+    assert align_to_trading_day(ts_1950, method="backward") == pd.Timestamp("1949-12-31")
+    assert align_to_trading_day(ts_1950, method="nearest") == pd.Timestamp("1950-01-03")
+
+    ts_lo_ns = pd.Timestamp("1900-01-01").as_unit("ns")
+    assert align_to_trading_day(ts_lo_ns, method="forward") == pd.Timestamp("1900-01-02")
+    assert align_to_trading_day(ts_lo_ns, method="nearest") == pd.Timestamp("1900-01-02")
+    with pytest.raises(IndexError):
+        get_previous_trading_day(ts_lo_ns, n_days=1)
+
+    ts_hi_ns = pd.Timestamp("2261-12-31").as_unit("ns")
+    assert get_previous_trading_day(ts_hi_ns, n_days=1) == pd.Timestamp("2261-12-30")
+    assert align_to_trading_day(ts_hi_ns, method="backward") == pd.Timestamp("2261-12-31")
+    assert align_to_trading_day(ts_hi_ns, method="nearest") == pd.Timestamp("2261-12-31")
+    with pytest.raises(IndexError):
+        get_next_trading_day(ts_hi_ns, n_days=1)
+
+    # Span > 106,751 days (int64 ns Timedelta limit): 110,010-day initial span & exhaustion
+    full_cal = get_trading_calendar("1900-01-02", "2261-12-31", exchange="NYSE")
+    next_55k = get_next_trading_day("1900-01-01", n_days=55_000)
+    assert next_55k == full_cal[54_999]
+    assert next_55k == pd.Timestamp("2109-10-11")
+    prev_55k = get_previous_trading_day("2261-12-31", n_days=55_000)
+    assert prev_55k == get_trading_calendar("1900-01-01", "2261-12-30", exchange="NYSE")[-55_000]
+    assert prev_55k == pd.Timestamp("2045-04-19")
+
+    # Exhausting calendar span with ns-unit input raises IndexError cleanly
+    ts_2024_ns = pd.Timestamp("2024-01-01").as_unit("ns")
+    with pytest.raises(IndexError):
+        get_next_trading_day(ts_2024_ns, n_days=100_000)
+    with pytest.raises(IndexError):
+        get_previous_trading_day(ts_2024_ns, n_days=100_000)
+
+
