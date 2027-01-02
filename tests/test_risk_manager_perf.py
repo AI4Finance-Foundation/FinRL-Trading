@@ -116,13 +116,33 @@ def test_cooldown_timezone_safety_peak_freeze_expiry_and_zero_weeks():
     dt_tz = pd.Timestamp("2024-02-01", tz="America/New_York")
     dt_naive = pd.Timestamp("2024-02-01")
     cd_until_tz = activate_cooldown("AAPL", dt_tz, cooldown_weeks=2)
-    assert cd_until_tz == pd.Timestamp("2024-02-15")
-    assert cd_until_tz.tzinfo is None
+    assert cd_until_tz == pd.Timestamp("2024-02-15", tz="America/New_York")
+    assert cd_until_tz.tzinfo is not None
 
     # Mixed tz-naive vs tz-aware cooldown comparison must not raise TypeError
     assert is_symbol_in_cooldown("AAPL", {"AAPL": pd.Timestamp("2024-02-15", tz="UTC")}, dt_naive) is True
     assert is_symbol_in_cooldown("AAPL", {"AAPL": pd.Timestamp("2024-02-01", tz="UTC")}, dt_naive) is False
     assert is_symbol_in_cooldown("AAPL", {"AAPL": pd.NaT}, dt_naive) is False
+
+    # Cross-timezone tz-aware comparisons must compare exact UTC instants (not stripped wall clock)
+    # 2024-02-15 01:00 UTC == 2024-02-14 20:00 EST -> 4h BEFORE 2024-02-15 00:00 EST -> still in cooldown
+    assert (
+        is_symbol_in_cooldown(
+            "AAPL",
+            {"AAPL": pd.Timestamp("2024-02-15 00:00:00", tz="America/New_York")},
+            pd.Timestamp("2024-02-15 01:00:00", tz="UTC"),
+        )
+        is True
+    )
+    # 2024-02-14 20:00 EST == 2024-02-15 01:00 UTC -> 1h AFTER 2024-02-15 00:00 UTC -> cooldown expired
+    assert (
+        is_symbol_in_cooldown(
+            "AAPL",
+            {"AAPL": pd.Timestamp("2024-02-15 00:00:00", tz="UTC")},
+            pd.Timestamp("2024-02-14 20:00:00", tz="America/New_York"),
+        )
+        is False
+    )
 
     pos_cd = PositionState("AAPL", dt_naive, 100.0, 110.0, dt_naive)
     pos_cd.in_cooldown = True
@@ -130,13 +150,13 @@ def test_cooldown_timezone_safety_peak_freeze_expiry_and_zero_weeks():
     assert pos_cd.is_in_cooldown(pd.Timestamp("2024-02-14 23:59:59", tz="UTC")) is True
     assert pos_cd.is_in_cooldown(pd.Timestamp("2024-02-15 00:00:00", tz="UTC")) is False
 
-    # Cooldown position peak_price must NOT be updated during cooldown, and stale flag clears after expiry
+    # Cooldown position peak_price must NOT be updated even when market price exceeds peak during cooldown
     rm = RiskManager(absolute_threshold=-0.05, trailing_threshold=-0.10, cooldown_weeks=2)
 
-    res_during = rm.check_stops({"AAPL": pos_cd}, {"AAPL": 50.0}, pd.Timestamp("2024-02-08"))
+    res_during = rm.check_stops({"AAPL": pos_cd}, {"AAPL": 150.0}, pd.Timestamp("2024-02-08"))
     assert len(res_during.triggered_stops) == 0
     assert "AAPL" in res_during.cooldowns_active
-    assert res_during.updated_positions["AAPL"].peak_price == 110.0  # frozen during cooldown
+    assert res_during.updated_positions["AAPL"].peak_price == 110.0  # frozen at 110.0 despite 150.0 price
     assert res_during.updated_positions["AAPL"].in_cooldown is True
 
     # On exact cooldown_until boundary (2024-02-15), cooldown expires and stale flag is cleared
@@ -158,6 +178,62 @@ def test_cooldown_timezone_safety_peak_freeze_expiry_and_zero_weeks():
     assert len(res0.triggered_stops) == 1
     assert res0.updated_positions["MSFT"].in_cooldown is False
     assert "MSFT" not in res0.cooldowns_active
+
+
+def test_review_regressions_update_peak_atomicity_position_guards_and_complex_rejection():
+    dt = pd.Timestamp("2024-02-01")
+
+    # 1. PositionState.update_peak must validate current_date BEFORE mutating peak_price/peak_date
+    pos = PositionState("AAPL", dt, 100.0, 110.0, dt)
+    with pytest.raises(ValueError):
+        pos.update_peak(150.0, pd.NaT)
+    assert pos.peak_price == 110.0
+    assert pos.peak_date == dt
+
+    # 2. check_position_stops must reject bool/None/complex thresholds and bool entry/peak prices
+    pos_gain = PositionState("AAPL", dt, 100.0, 100.0, dt)
+    assert check_position_stops("AAPL", pos_gain, 150.0, dt, True, -0.10) is None
+    assert check_position_stops("AAPL", pos_gain, 98.0, dt, None, -0.10) is None
+    assert check_position_stops("AAPL", pos_gain, 98.0, dt, -0.05, None) is None
+    assert check_position_stops("AAPL", pos_gain, 50.0, dt, None, -0.10).trigger_type == "trailing"
+    assert check_position_stops("AAPL", pos_gain, 98.0, dt, np.complex128(-0.01), -0.10) is None
+    assert check_position_stops("AAPL", pos_gain, 50.0, dt, np.complex128(-0.05), -0.10).trigger_type == "trailing"
+    pos_bool_entry = PositionState("AAPL", dt, True, 100.0, dt)
+    assert check_position_stops("AAPL", pos_bool_entry, 96.0, dt, -0.05, -0.10) is None
+    pos_bool_peak = PositionState("AAPL", dt, 100.0, True, dt)
+    assert check_position_stops("AAPL", pos_bool_peak, 96.0, dt, -0.05, -0.05) is None
+
+    # 3. Complex scalars rejected cleanly across validators and stop checks (no TypeError on float())
+    for bad_complex in (np.complex64(1 + 2j), np.complex128(-0.05)):
+        trig_a, loss_a = check_absolute_stop(bad_complex, 90.0, -0.05)
+        assert trig_a is False and math.isnan(loss_a)
+        trig_c, loss_c = check_trailing_stop(100.0, 90.0, bad_complex)
+        assert trig_c is False and math.isnan(loss_c)
+        with pytest.raises(ValueError):
+            RiskManager(absolute_threshold=bad_complex)
+        with pytest.raises(ValueError):
+            RiskManager(cooldown_weeks=bad_complex)
+        with pytest.raises(ValueError):
+            activate_cooldown("AAPL", dt, bad_complex)
+        assert pos.update_peak(bad_complex, dt) is False
+
+    # 4. Cross-timezone cooldown comparison inside RiskManager.check_stops respects exact UTC instant
+    rm = RiskManager(absolute_threshold=-0.25, trailing_threshold=-0.10, cooldown_weeks=2)
+    pos_ny = rm.create_position("AAPL", pd.Timestamp("2024-02-01", tz="America/New_York"), 100.0)
+    assert pos_ny.entry_date.tzinfo is not None
+    pos_ny.in_cooldown = True
+    pos_ny.cooldown_until = pd.Timestamp("2024-02-15 00:00:00", tz="America/New_York")
+    # 2024-02-15 01:00 UTC == 2024-02-14 20:00 EST -> MUST remain in cooldown
+    res_still = rm.check_stops({"AAPL": pos_ny}, {"AAPL": 80.0}, pd.Timestamp("2024-02-15 01:00:00", tz="UTC"))
+    assert len(res_still.triggered_stops) == 0
+    assert "AAPL" in res_still.cooldowns_active
+    assert res_still.updated_positions["AAPL"].in_cooldown is True
+    assert res_still.updated_positions["AAPL"].peak_price == 100.0
+    # 2024-02-15 06:00 UTC == 2024-02-15 01:00 EST -> cooldown expired -> trailing stop triggers
+    res_done = rm.check_stops({"AAPL": pos_ny}, {"AAPL": 80.0}, pd.Timestamp("2024-02-15 06:00:00", tz="UTC"))
+    assert len(res_done.triggered_stops) == 1
+    assert res_done.triggered_stops[0].trigger_type == "trailing"
+
 
 
 def test_validation_and_from_config_respects_enabled_flags():

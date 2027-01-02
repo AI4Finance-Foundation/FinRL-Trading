@@ -31,15 +31,26 @@ DateLike = Union[str, _date, datetime, pd.Timestamp, np.datetime64]
 _INF = math.inf
 _NAN = math.nan
 _MISSING = object()
+_REAL_SCALARS = (int, float, np.floating, np.integer)
+
+
+def _coerce_real_scalar(value: object) -> Optional[float]:
+    """Convert a non-bool real scalar (int/float/np.floating/np.integer) to float, else None."""
+    t = type(value)
+    if t is float:
+        return value
+    if t is int:
+        return float(value)
+    if isinstance(value, _REAL_SCALARS) and not isinstance(value, bool):
+        return float(value)
+    return None
 
 
 def _normalize_timestamp(value: DateLike) -> pd.Timestamp:
-    """Normalize a scalar date-like value to a tz-naive pd.Timestamp."""
+    """Normalize a scalar date-like value to a validated pd.Timestamp, preserving tzinfo."""
     if type(value) is pd.Timestamp:
         if pd.isna(value):
             raise ValueError(f"Invalid timestamp value: {value!r}")
-        if value.tzinfo is not None:
-            return value.tz_localize(None)
         return value
 
     if value is None or isinstance(value, (list, tuple, set, dict, np.ndarray, pd.Index, pd.Series)):
@@ -48,37 +59,40 @@ def _normalize_timestamp(value: DateLike) -> pd.Timestamp:
     ts = pd.Timestamp(value)
     if pd.isna(ts):
         raise ValueError(f"Invalid timestamp value: {value!r}")
-    if ts.tzinfo is not None:
-        return ts.tz_localize(None)
     return ts
+
+
+def _timestamps_less(lhs: pd.Timestamp, rhs: pd.Timestamp) -> bool:
+    """Compare two validated Timestamps by exact instant, stripping tz only when mixed."""
+    if lhs.tzinfo is None and rhs.tzinfo is None:
+        return lhs < rhs
+    if lhs.tzinfo is not None and rhs.tzinfo is not None:
+        return lhs < rhs
+    if lhs.tzinfo is not None:
+        return lhs.tz_localize(None) < rhs
+    return lhs < rhs.tz_localize(None)
 
 
 def _validate_cooldown_weeks(cooldown_weeks: Union[int, float]) -> float:
     """Validate non-negative finite cooldown duration in weeks."""
-    if isinstance(cooldown_weeks, bool) or not isinstance(cooldown_weeks, (int, float, np.number)):
-        raise ValueError(f"cooldown_weeks must be a non-negative number, got {cooldown_weeks!r}")
-    weeks = float(cooldown_weeks)
-    if not math.isfinite(weeks) or weeks < 0.0:
+    val = _coerce_real_scalar(cooldown_weeks)
+    if val is None or not math.isfinite(val) or val < 0.0:
         raise ValueError(f"cooldown_weeks must be finite and >= 0, got {cooldown_weeks!r}")
-    return weeks
+    return val
 
 
 def _validate_threshold(threshold: float, name: str) -> float:
     """Validate a finite non-positive stop-loss threshold."""
-    if isinstance(threshold, bool) or not isinstance(threshold, (int, float, np.number)):
-        raise ValueError(f"{name} must be a finite number <= 0, got {threshold!r}")
-    val = float(threshold)
-    if not math.isfinite(val) or val > 0.0:
+    val = _coerce_real_scalar(threshold)
+    if val is None or not math.isfinite(val) or val > 0.0:
         raise ValueError(f"{name} must be finite and <= 0, got {threshold!r}")
     return val
 
 
 def _is_valid_positive_price(value: object) -> bool:
     """Return True if value is a finite real number strictly greater than zero."""
-    if isinstance(value, bool) or not isinstance(value, (int, float, np.number)):
-        return False
-    fval = float(value)
-    return 0.0 < fval < _INF
+    fval = _coerce_real_scalar(value)
+    return fval is not None and 0.0 < fval < _INF
 
 
 # ============================================================================
@@ -133,16 +147,14 @@ class PositionState:
         Returns:
             True if peak was updated
         """
-        if isinstance(current_price, bool) or not isinstance(current_price, (int, float, np.number)):
+        price = _coerce_real_scalar(current_price)
+        if price is None or not (0.0 < price < _INF):
             return False
 
-        price = float(current_price)
-        if not (0.0 < price < _INF):
-            return False
-
-        if not (0.0 < self.peak_price < _INF) or price > self.peak_price:
+        if not _is_valid_positive_price(self.peak_price) or price > self.peak_price:
+            new_date = _normalize_timestamp(current_date)
             self.peak_price = price
-            self.peak_date = _normalize_timestamp(current_date)
+            self.peak_date = new_date
             return True
         return False
 
@@ -158,7 +170,7 @@ class PositionState:
         if type(cd_raw) is pd.Timestamp:
             if pd.isna(cd_raw):
                 return False
-            cd_ts = cd_raw.tz_localize(None) if cd_raw.tzinfo is not None else cd_raw
+            cd_ts = cd_raw
         else:
             try:
                 cd_ts = _normalize_timestamp(cd_raw)
@@ -166,7 +178,7 @@ class PositionState:
                 return False
 
         as_of_ts = _normalize_timestamp(as_of_date)
-        return as_of_ts < cd_ts
+        return _timestamps_less(as_of_ts, cd_ts)
 
 
 @dataclass
@@ -201,21 +213,18 @@ def check_absolute_stop(
     Returns ``(False, nan)`` safely when ``entry_price <= 0``, ``current_price < 0``,
     any input is non-finite, or inputs are non-numeric.
     """
+    entry = _coerce_real_scalar(entry_price)
+    current = _coerce_real_scalar(current_price)
+    thr = _coerce_real_scalar(threshold)
+
     if (
-        isinstance(entry_price, bool)
-        or isinstance(current_price, bool)
-        or isinstance(threshold, bool)
-        or not isinstance(entry_price, (int, float, np.number))
-        or not isinstance(current_price, (int, float, np.number))
-        or not isinstance(threshold, (int, float, np.number))
+        entry is None
+        or current is None
+        or thr is None
+        or not (0.0 < entry < _INF)
+        or not (0.0 <= current < _INF)
+        or not (-_INF < thr < _INF)
     ):
-        return False, _NAN
-
-    entry = float(entry_price)
-    current = float(current_price)
-    thr = float(threshold)
-
-    if not (0.0 < entry < _INF) or not (0.0 <= current < _INF) or not (-_INF < thr < _INF):
         return False, _NAN
 
     loss_pct = (current - entry) / entry
@@ -234,21 +243,18 @@ def check_trailing_stop(
     Returns ``(False, nan)`` safely when ``peak_price <= 0``, ``current_price < 0``,
     any input is non-finite, or inputs are non-numeric.
     """
+    peak = _coerce_real_scalar(peak_price)
+    current = _coerce_real_scalar(current_price)
+    thr = _coerce_real_scalar(threshold)
+
     if (
-        isinstance(peak_price, bool)
-        or isinstance(current_price, bool)
-        or isinstance(threshold, bool)
-        or not isinstance(peak_price, (int, float, np.number))
-        or not isinstance(current_price, (int, float, np.number))
-        or not isinstance(threshold, (int, float, np.number))
+        peak is None
+        or current is None
+        or thr is None
+        or not (0.0 < peak < _INF)
+        or not (0.0 <= current < _INF)
+        or not (-_INF < thr < _INF)
     ):
-        return False, _NAN
-
-    peak = float(peak_price)
-    current = float(current_price)
-    thr = float(threshold)
-
-    if not (0.0 < peak < _INF) or not (0.0 <= current < _INF) or not (-_INF < thr < _INF):
         return False, _NAN
 
     loss_from_peak_pct = (current - peak) / peak
@@ -268,26 +274,33 @@ def check_position_stops(
     Check both stop-loss rules for a single position.
 
     If both stops trigger, absolute takes priority. Each reference return is
-    computed at most once, and invalid/non-positive reference prices are guarded
-    without raising ZeroDivisionError.
+    computed at most once, and invalid/non-positive reference prices or
+    non-real/bool thresholds are guarded safely.
     """
-    if isinstance(current_price, bool) or not isinstance(current_price, (int, float, np.number)):
-        return None
-
-    price = float(current_price)
-    if not (0.0 <= price < _INF):
+    price = _coerce_real_scalar(current_price)
+    if price is None or not (0.0 <= price < _INF):
         return None
 
     trigger_ts = _normalize_timestamp(current_date)
 
-    entry = position.entry_price
-    peak = position.peak_price
+    raw_entry = position.entry_price
+    entry = raw_entry if type(raw_entry) is float else _coerce_real_scalar(raw_entry)
+    if entry is not None and 0.0 < entry < _INF:
+        loss_from_entry = (price - entry) / entry
+    else:
+        entry = raw_entry
+        loss_from_entry = _NAN
 
-    loss_from_entry = (price - entry) / entry if (0.0 < entry < _INF) else _NAN
-    loss_from_peak = (price - peak) / peak if (0.0 < peak < _INF) else _NAN
+    raw_peak = position.peak_price
+    peak = raw_peak if type(raw_peak) is float else _coerce_real_scalar(raw_peak)
+    if peak is not None and 0.0 < peak < _INF:
+        loss_from_peak = (price - peak) / peak
+    else:
+        peak = raw_peak
+        loss_from_peak = _NAN
 
-    abs_thr = float(absolute_threshold)
-    if (-_INF < abs_thr < _INF) and loss_from_entry <= abs_thr:
+    abs_thr = absolute_threshold if type(absolute_threshold) is float else _coerce_real_scalar(absolute_threshold)
+    if abs_thr is not None and (-_INF < abs_thr < _INF) and loss_from_entry <= abs_thr:
         return StopLossSignal(
             symbol=symbol,
             trigger_type="absolute",
@@ -300,8 +313,8 @@ def check_position_stops(
             threshold_breached=abs_thr,
         )
 
-    trail_thr = float(trailing_threshold)
-    if (-_INF < trail_thr < _INF) and loss_from_peak <= trail_thr:
+    trail_thr = trailing_threshold if type(trailing_threshold) is float else _coerce_real_scalar(trailing_threshold)
+    if trail_thr is not None and (-_INF < trail_thr < _INF) and loss_from_peak <= trail_thr:
         return StopLossSignal(
             symbol=symbol,
             trigger_type="trailing",
@@ -344,12 +357,13 @@ def update_position_peaks(
         if raw_price is not missing:
             if type(raw_price) is float:
                 price = raw_price
-                if 0.0 < price < inf and (not (0.0 < peak < inf) or price > peak):
-                    peak = price
-                    peak_date = as_of_ts
-            elif not isinstance(raw_price, bool) and isinstance(raw_price, (int, np.floating, np.integer)):
+            elif type(raw_price) is int or (not isinstance(raw_price, bool) and isinstance(raw_price, _REAL_SCALARS)):
                 price = float(raw_price)
-                if 0.0 < price < inf and (not (0.0 < peak < inf) or price > peak):
+            else:
+                price = _NAN
+            if 0.0 < price < inf:
+                peak_ok = (0.0 < peak < inf) if type(peak) is float else _is_valid_positive_price(peak)
+                if not peak_ok or price > peak:
                     peak = price
                     peak_date = as_of_ts
 
@@ -398,7 +412,7 @@ def is_symbol_in_cooldown(
     if type(cooldown_until) is pd.Timestamp:
         if pd.isna(cooldown_until):
             return False
-        cd_ts = cooldown_until.tz_localize(None) if cooldown_until.tzinfo is not None else cooldown_until
+        cd_ts = cooldown_until
     else:
         try:
             cd_ts = _normalize_timestamp(cooldown_until)
@@ -406,7 +420,7 @@ def is_symbol_in_cooldown(
             return False
 
     as_of_ts = _normalize_timestamp(as_of_date)
-    return as_of_ts < cd_ts
+    return _timestamps_less(as_of_ts, cd_ts)
 
 
 # ============================================================================
@@ -479,7 +493,7 @@ class RiskManager:
             if position.in_cooldown:
                 cd_raw = position.cooldown_until
                 if cd_raw is not None:
-                    if type(cd_raw) is pd.Timestamp and cd_raw.tzinfo is None and cd_raw == cd_raw:
+                    if type(cd_raw) is pd.Timestamp and cd_raw == cd_raw:
                         cd_ts = cd_raw
                     elif type(cd_raw) is pd.Timestamp and pd.isna(cd_raw):
                         cd_ts = None
@@ -489,7 +503,7 @@ class RiskManager:
                         except ValueError:
                             cd_ts = None
 
-                    if cd_ts is not None and as_of_ts < cd_ts:
+                    if cd_ts is not None and _timestamps_less(as_of_ts, cd_ts):
                         updated_positions[symbol] = pos_cls(
                             symbol,
                             position.entry_date,
@@ -512,7 +526,7 @@ class RiskManager:
 
             if type(raw_price) is float:
                 price = raw_price
-            elif type(raw_price) is int or (not isinstance(raw_price, bool) and isinstance(raw_price, (np.floating, np.integer))):
+            elif type(raw_price) is int or (not isinstance(raw_price, bool) and isinstance(raw_price, _REAL_SCALARS)):
                 price = float(raw_price)
             else:
                 updated_positions[symbol] = pos_cls(
