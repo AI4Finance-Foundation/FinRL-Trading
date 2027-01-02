@@ -140,7 +140,16 @@ class AlpacaManager:
             Portfolio value
         """
         account_info = self.get_account_info(account_name)
-        return float(account_info.get('portfolio_value', 0))
+        raw_value = account_info.get('portfolio_value')
+        if raw_value is None or raw_value == '':
+            raw_value = account_info.get('equity')
+        if raw_value is None or raw_value == '':
+            return 0.0
+        try:
+            value = float(raw_value)
+        except (TypeError, ValueError):
+            return 0.0
+        return value if math.isfinite(value) else 0.0
 
     def get_orders(self, status: str = 'all', limit: int = 500, direction: str = 'desc',
                    account_name: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -411,7 +420,7 @@ class AlpacaManager:
         account = self._get_account(account_name)
 
         # Detect market status and decide order TIF
-        is_open = self._is_market_open()
+        is_open = self._is_market_open(account=account)
         use_opg = (not is_open) and (market_closed_action == 'opg')
         default_tif = 'opg' if use_opg else 'day'
 
@@ -424,7 +433,7 @@ class AlpacaManager:
                 self.logger.warning(f"Failed to cancel open orders before rebalance: {e}")
 
         # Ensure asset metadata is available
-        self._ensure_assets_loaded()
+        self._ensure_assets_loaded(account=account)
 
         # Get current positions and portfolio value
         positions = self.get_positions(account_name)
@@ -446,10 +455,13 @@ class AlpacaManager:
             except Exception:
                 self.logger.warning(f"Invalid weight for {s}: {w}; treating as 0")
                 w_float = 0.0
-            if w_float < 0:
+            if not math.isfinite(w_float):
+                self.logger.warning(f"Non-finite weight for {s}: {w}; treating as 0")
+                w_float = 0.0
+            elif w_float < 0:
                 self.logger.info(f"Negative weight for {s} -> clamped to 0")
                 w_float = 0.0
-            if self._is_symbol_tradable(s):
+            if self._is_symbol_tradable(s, account=account):
                 filtered_targets[s] = w_float
             else:
                 self.logger.info(f"Skipping non-tradable or inactive asset: {s}")
@@ -492,8 +504,8 @@ class AlpacaManager:
                 price = None
                 try:
                     price = self._get_latest_price(symbol, account=account)
-                except Exception:
-                    print(f"Failed to get latest price for {symbol}: {e}")
+                except Exception as e:
+                    self.logger.warning(f"Failed to get latest price for {symbol}: {e}")
                     price = None
                 if price is None:
                     try:
@@ -503,7 +515,7 @@ class AlpacaManager:
                             price = float(pos_map[symbol]['avg_entry_price'])
                     except Exception:
                         price = None
-                if price is None:
+                if price is None or not math.isfinite(price) or price <= 0:
                     price = 100.0
 
                 shares_to_trade = value_to_trade / price  # negative
@@ -513,11 +525,11 @@ class AlpacaManager:
                 shares_abs = min(shares_abs, available_qty)
 
                 # Rounding for non-fractionable assets
-                if not self._is_symbol_fractionable(symbol):
+                if not self._is_symbol_fractionable(symbol, account=account):
                     shares_abs = math.floor(shares_abs)
 
                 # Respect minimum share quantity
-                if shares_abs >= (0.0001 if self._is_symbol_fractionable(symbol) else 1.0):
+                if shares_abs >= (0.0001 if self._is_symbol_fractionable(symbol, account=account) else 1.0):
                     sell_orders.append(OrderRequest(
                         symbol=symbol,
                         quantity=shares_abs,
@@ -571,7 +583,7 @@ class AlpacaManager:
                             price = float(pos_map[symbol]['avg_entry_price'])
                     except Exception:
                         price = None
-                if price is None:
+                if price is None or not math.isfinite(price) or price <= 0:
                     price = 100.0
 
                 if value_to_trade > 0 and price > 0:
@@ -593,10 +605,10 @@ class AlpacaManager:
             if scaled_value < min_notional:
                 continue
             qty = scaled_value / price
-            if not self._is_symbol_fractionable(symbol):
+            if not self._is_symbol_fractionable(symbol, account=account):
                 qty = math.floor(qty)
             # Minimum quantity check
-            if qty >= (0.0001 if self._is_symbol_fractionable(symbol) else 1.0):
+            if qty >= (0.0001 if self._is_symbol_fractionable(symbol, account=account) else 1.0):
                 buy_orders.append(OrderRequest(
                     symbol=symbol,
                     quantity=qty,
@@ -656,12 +668,17 @@ class AlpacaManager:
                 'used_time_in_force': default_tif
             }
 
-    def _ensure_assets_loaded(self):
+    def _ensure_assets_loaded(self, account: Optional[AlpacaAccount] = None):
         """Load and cache active assets list once."""
         if self._assets_loaded:
             return
         try:
-            assets = self._api_request("GET", "/v2/assets", params={"status": "active"}, account=self._get_account())
+            assets = self._api_request(
+                "GET",
+                "/v2/assets",
+                params={"status": "active"},
+                account=self._get_account() if account is None else account,
+            )
             if isinstance(assets, list):
                 for a in assets:
                     sym = a.get('symbol')
@@ -672,13 +689,17 @@ class AlpacaManager:
         except Exception as e:
             self.logger.warning(f"Failed to load assets list: {e}")
 
-    def _get_asset_info(self, symbol: str) -> Optional[Dict[str, Any]]:
+    def _get_asset_info(self, symbol: str, account: Optional[AlpacaAccount] = None) -> Optional[Dict[str, Any]]:
         """Get asset info for a symbol, using cache then API fallback."""
         sym = (symbol or "").upper()
         if sym in self._asset_cache:
             return self._asset_cache[sym]
         try:
-            info = self._api_request("GET", f"/v2/assets/{sym}", account=self._get_account())
+            info = self._api_request(
+                "GET",
+                f"/v2/assets/{sym}",
+                account=self._get_account() if account is None else account,
+            )
             if isinstance(info, dict):
                 self._asset_cache[sym] = info
                 return info
@@ -686,27 +707,31 @@ class AlpacaManager:
             return None
         return None
 
-    def _is_symbol_tradable(self, symbol: str) -> bool:
-        info = self._get_asset_info(symbol)
+    def _is_symbol_tradable(self, symbol: str, account: Optional[AlpacaAccount] = None) -> bool:
+        info = self._get_asset_info(symbol, account=account)
         if not info:
             return False
         return bool(info.get('tradable', False)) and (info.get('status') == 'active')
 
-    def _is_symbol_fractionable(self, symbol: str) -> bool:
-        info = self._get_asset_info(symbol)
+    def _is_symbol_fractionable(self, symbol: str, account: Optional[AlpacaAccount] = None) -> bool:
+        info = self._get_asset_info(symbol, account=account)
         if not info:
             return False
         return bool(info.get('fractionable', False))
 
-    def _get_market_clock(self) -> Optional[Dict[str, Any]]:
+    def _get_market_clock(self, account: Optional[AlpacaAccount] = None) -> Optional[Dict[str, Any]]:
         try:
-            return self._api_request("GET", "/v2/clock", account=self._get_account())
+            return self._api_request(
+                "GET",
+                "/v2/clock",
+                account=self._get_account() if account is None else account,
+            )
         except Exception as e:
             self.logger.warning(f"Failed to get market clock: {e}")
             return None
 
-    def _is_market_open(self) -> bool:
-        clock = self._get_market_clock()
+    def _is_market_open(self, account: Optional[AlpacaAccount] = None) -> bool:
+        clock = self._get_market_clock(account=account)
         if isinstance(clock, dict):
             val = clock.get('is_open')
             try:
