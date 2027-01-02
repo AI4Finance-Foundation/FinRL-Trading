@@ -64,6 +64,22 @@ def _coerce_int(value: object, name: str, min_value: int = 1) -> int:
     return ival
 
 
+def _sanitize_object_values(values: object, name: str) -> np.ndarray:
+    """Validate an object-dtype 1D sequence/column: reject bool/complex, map None/pd.NA to NaN."""
+    out = np.empty(len(values), dtype=np.float64)
+    for i, item in enumerate(values):
+        if item is None or item is pd.NA or item is pd.NaT:
+            out[i] = np.nan
+        elif isinstance(item, (bool, np.bool_, complex, np.complexfloating, str, bytes)):
+            raise ValueError(f"{name} contains unsupported value {item!r}")
+        else:
+            try:
+                out[i] = float(item)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{name} contains non-numeric value {item!r}") from exc
+    return out
+
+
 def _extract_float64_1d(data: object, name: str = "series") -> Tuple[np.ndarray, Optional[pd.Index]]:
     """Extract a contiguous float64 1D NumPy array from a Series or sequence.
 
@@ -92,28 +108,32 @@ def _extract_float64_1d(data: object, name: str = "series") -> Tuple[np.ndarray,
         else:
             index = data.index
             raw_series = data
-        try:
-            arr = raw_series.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"{name} contains non-numeric or unsupported values") from exc
+        if dtype == object:
+            arr = _sanitize_object_values(raw_series, name)
+        else:
+            try:
+                arr = raw_series.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{name} contains non-numeric or unsupported values") from exc
+    elif isinstance(data, (list, tuple)):
+        if len(data) == 0:
+            return np.empty(0, dtype=np.float64), None
+        arr = _sanitize_object_values(data, name)
     else:
         raw_arr = np.asarray(data)
         if raw_arr.ndim != 1:
             raise ValueError(f"{name} must be 1-dimensional, got shape {raw_arr.shape}")
         if raw_arr.size == 0:
             return np.empty(0, dtype=np.float64), None
-        if np.iscomplexobj(raw_arr) or np.issubdtype(raw_arr.dtype, np.bool_):
+        if np.iscomplexobj(raw_arr) or np.issubdtype(raw_arr.dtype, np.bool_) or raw_arr.dtype.kind in ("U", "S"):
             raise ValueError(f"{name} must have a real numeric dtype, got {raw_arr.dtype}")
         if raw_arr.dtype == object:
-            for item in raw_arr:
-                if item is None or item is pd.NA:
-                    continue
-                if isinstance(item, (bool, np.bool_, complex, np.complexfloating)):
-                    raise ValueError(f"{name} contains unsupported boolean or complex value {item!r}")
-        try:
-            arr = np.asarray(raw_arr, dtype=np.float64)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"{name} contains non-numeric values") from exc
+            arr = _sanitize_object_values(raw_arr, name)
+        else:
+            try:
+                arr = np.asarray(raw_arr, dtype=np.float64)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{name} contains non-numeric values") from exc
 
     finite_mask = np.isfinite(arr)
     if not finite_mask.all():
@@ -133,10 +153,12 @@ def _extract_panel_float64(panel: pd.DataFrame) -> Tuple[np.ndarray, pd.Index, L
     if panel.empty or len(cols) == 0:
         return np.empty((0, len(cols)), dtype=np.float64), panel.index[:0], cols
 
-    for col in cols:
-        dt = panel[col].dtype
+    has_object_col = False
+    for pos, (col, dt) in enumerate(zip(cols, panel.dtypes)):
         if pd.api.types.is_complex_dtype(dt) or pd.api.types.is_bool_dtype(dt):
             raise ValueError(f"Column {col!r} has unsupported dtype {dt}")
+        if dt == object:
+            has_object_col = True
 
     df = panel
     if isinstance(df.index, pd.DatetimeIndex):
@@ -145,10 +167,20 @@ def _extract_panel_float64(panel: pd.DataFrame) -> Tuple[np.ndarray, pd.Index, L
         if not df.index.is_monotonic_increasing:
             df = df.sort_index(kind="mergesort")
 
-    try:
-        arr = df.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("panel contains non-numeric or unsupported values") from exc
+    if has_object_col:
+        n_rows, n_cols = df.shape
+        arr = np.empty((n_rows, n_cols), dtype=np.float64)
+        for pos, col in enumerate(cols):
+            col_s = df.iloc[:, pos]
+            if col_s.dtype == object:
+                arr[:, pos] = _sanitize_object_values(col_s, f"column {col!r}")
+            else:
+                arr[:, pos] = col_s.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+    else:
+        try:
+            arr = df.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("panel contains non-numeric or unsupported values") from exc
 
     return np.ascontiguousarray(arr, dtype=np.float64), df.index, cols
 
@@ -223,36 +255,45 @@ def _compute_core_metrics_from_array(
     total_return = (end_val / start_val - 1.0) * 100.0
     result["total_return"] = float(total_return)
 
-    # Daily simple returns on valid positive prior values
+    # Daily simple returns on valid positive prior values (direct division avoids 1/prev subnormal overflow)
     prev = vals[:-1]
     curr = vals[1:]
     valid_prev = prev > 0.0
     has_nonpos = bool((~valid_prev).any()) or bool(end_val <= 0.0)
     if valid_prev.all():
-        daily_returns = curr / prev - 1.0
+        daily_returns = np.empty(n_vals - 1, dtype=np.float64)
+        np.divide(curr, prev, out=daily_returns)
+        daily_returns -= 1.0
     else:
-        daily_returns = curr[valid_prev] / prev[valid_prev] - 1.0
+        daily_returns = np.empty(int(np.count_nonzero(valid_prev)), dtype=np.float64)
+        np.divide(curr[valid_prev], prev[valid_prev], out=daily_returns)
+        daily_returns -= 1.0
 
     n = daily_returns.size
 
     if end_val <= 0.0:
         result["annual_return"] = -100.0
     elif not has_nonpos:
-        log_ratio = math.log(end_val / start_val)
+        log_ratio = math.log(end_val) - math.log(start_val)
         exp_arg = log_ratio * (trading_days_per_year / (n_vals - 1))
-        ann_ret_dec = math.expm1(exp_arg) if exp_arg < 700.0 else math.inf
-        if math.isfinite(ann_ret_dec):
-            result["annual_return"] = float(ann_ret_dec * 100.0)
-        else:
+        if exp_arg <= -750.0:
             result["annual_return"] = -100.0
+        elif exp_arg >= 700.0:
+            result["annual_return"] = math.inf
+        else:
+            result["annual_return"] = float(math.expm1(exp_arg) * 100.0)
     elif n > 0:
         if (daily_returns <= -1.0).any():
             result["annual_return"] = -100.0
         else:
             log_sum = float(np.sum(np.log1p(daily_returns)))
             exp_arg = log_sum * (trading_days_per_year / n)
-            ann_ret_dec = math.expm1(exp_arg) if exp_arg < 700.0 else -1.0
-            result["annual_return"] = float(ann_ret_dec * 100.0) if math.isfinite(ann_ret_dec) else -100.0
+            if exp_arg <= -750.0:
+                result["annual_return"] = -100.0
+            elif exp_arg >= 700.0:
+                result["annual_return"] = math.inf
+            else:
+                result["annual_return"] = float(math.expm1(exp_arg) * 100.0)
 
     if n == 0:
         return result
@@ -374,7 +415,9 @@ def _compute_daily_returns(series: pd.Series) -> pd.Series:
     if not valid.any():
         return pd.Series(dtype=float)
 
-    rets = curr[valid] / prev[valid] - 1.0
+    rets = np.empty(int(np.count_nonzero(valid)), dtype=np.float64)
+    np.divide(curr[valid], prev[valid], out=rets)
+    rets -= 1.0
     if index is not None:
         ret_index = index[1:][valid]
         return pd.Series(rets, index=ret_index, dtype=np.float64)
@@ -445,9 +488,9 @@ def compute_extended_metrics(
     core = _compute_core_metrics_from_array(vals, rfr, ann_days)
     result.update(core)
 
-    # Underwater spell durations (O(T) vectorized run-length encoding)
+    # Underwater spell durations (O(T) vectorized run-length encoding, positive peaks only)
     running_max = np.maximum.accumulate(vals)
-    underwater = vals < running_max
+    underwater = (running_max > 0.0) & (vals < running_max)
     if underwater.any():
         padded = np.empty(n_vals + 2, dtype=np.int8)
         padded[0] = 0
@@ -468,9 +511,13 @@ def compute_extended_metrics(
     curr = vals[1:]
     valid_prev = prev > 0.0
     if valid_prev.all():
-        daily_returns = curr / prev - 1.0
+        daily_returns = np.empty(n_vals - 1, dtype=np.float64)
+        np.divide(curr, prev, out=daily_returns)
+        daily_returns -= 1.0
     else:
-        daily_returns = curr[valid_prev] / prev[valid_prev] - 1.0
+        daily_returns = np.empty(int(np.count_nonzero(valid_prev)), dtype=np.float64)
+        np.divide(curr[valid_prev], prev[valid_prev], out=daily_returns)
+        daily_returns -= 1.0
 
     n = daily_returns.size
     result["n_periods"] = int(n)
@@ -479,17 +526,18 @@ def compute_extended_metrics(
 
     result["win_rate"] = float(np.count_nonzero(daily_returns > 0.0)) / n * 100.0
 
-    # Sortino ratio using full-sample target downside deviation
-    if mar_val == 0.0:
-        mar_daily = 0.0
-    elif mar_val > -1.0:
-        mar_daily = math.expm1(math.log1p(mar_val) / ann_days)
-    else:
-        mar_daily = mar_val / ann_days
-    downside = np.minimum(daily_returns - mar_daily, 0.0)
-    downside_dev = math.sqrt(float(np.dot(downside, downside)) / n) * math.sqrt(ann_days)
-    if downside_dev > _VOL_EPS and math.isfinite(core["annual_return"]):
-        result["sortino_ratio"] = float(((core["annual_return"] / 100.0) - rfr) / downside_dev)
+    # Sortino ratio using full-sample target downside deviation (requires valid positive start)
+    if float(vals[0]) > 0.0:
+        if mar_val == 0.0:
+            mar_daily = 0.0
+        elif mar_val > -1.0:
+            mar_daily = math.expm1(math.log1p(mar_val) / ann_days)
+        else:
+            mar_daily = mar_val / ann_days
+        downside = np.minimum(daily_returns - mar_daily, 0.0)
+        downside_dev = math.sqrt(float(np.dot(downside, downside)) / n) * math.sqrt(ann_days)
+        if downside_dev > _VOL_EPS and math.isfinite(core["annual_return"]):
+            result["sortino_ratio"] = float(((core["annual_return"] / 100.0) - rfr) / downside_dev)
 
     # Historical 95% daily VaR and CVaR (Expected Shortfall)
     var_95_dec = float(np.percentile(daily_returns, 5.0))
@@ -551,47 +599,50 @@ def compute_rolling_metrics(
 
     prev = vals[:-1]
     curr = vals[1:]
-    inv_prev = np.zeros_like(prev)
-    np.divide(1.0, prev, out=inv_prev, where=prev > 0.0)
-    r = curr * inv_prev - 1.0
+    r = np.empty(n_vals - 1, dtype=np.float64)
+    np.divide(curr, prev, out=r, where=prev > 0.0)
+    r[prev <= 0.0] = 0.0
+    r[prev > 0.0] -= 1.0
 
-    # Identify bankruptcy windows (any return <= -1.0) via O(T) prefix sum
+    # Identify dirty windows (any non-positive prior or bankruptcy return <= -1.0 or non-positive start)
+    start_vals = vals[:m]
+    end_vals = vals[rw:]
     bad_ret = (r <= -1.0).astype(np.int64)
     cs_bad = np.empty(n_vals, dtype=np.int64)
     cs_bad[0] = 0
     np.cumsum(bad_ret, out=cs_bad[1:])
     has_bad = (cs_bad[rw:] - cs_bad[:-rw]) > 0
 
-    # O(T) prefix sum of log1p(r) for overflow-safe geometric annual return
-    cs_log = np.empty(n_vals, dtype=np.float64)
-    cs_log[0] = 0.0
-    safe_r = np.where(r > -1.0, r, -1.0)
-    np.log1p(safe_r, out=cs_log[1:])
-    np.cumsum(cs_log[1:], out=cs_log[1:])
-    win_log = cs_log[rw:] - cs_log[:-rw]
-    expm1_arg = win_log * ann_scale
-    ann_ret_dec = np.full(m, -1.0, dtype=np.float64)
-    in_range = (expm1_arg < 700.0) & (expm1_arg > -750.0) & (~has_bad)
-    ann_ret_dec[in_range] = np.expm1(expm1_arg[in_range])
-    ann_ret_dec[has_bad] = -1.0
-    del cs_log, cs_bad, bad_ret, safe_r, expm1_arg, in_range
-
-    # O(T) window total return
-    total_return = np.zeros(m, dtype=np.float64)
-    start_vals = vals[:m]
-    end_vals = vals[rw:]
-    np.divide(end_vals, start_vals, out=total_return, where=start_vals > 0.0)
-    total_return -= 1.0
-    total_return *= 100.0
-    del inv_prev
-
-    # O(T) count of invalid prior prices (<= 0) inside each window
     bad_prev = (prev <= 0.0).astype(np.int64)
     cs_bad_prev = np.empty(n_vals, dtype=np.int64)
     cs_bad_prev[0] = 0
     np.cumsum(bad_prev, out=cs_bad_prev[1:])
     has_bad_prev = (cs_bad_prev[rw:] - cs_bad_prev[:-rw]) > 0
-    del bad_prev, cs_bad_prev
+    dirty_win = has_bad | has_bad_prev | (start_vals <= 0.0)
+    del bad_ret, cs_bad, bad_prev, cs_bad_prev
+
+    # Direct window endpoint log-ratio: log(end) - log(start) avoids -inf/NaN prefix poisoning,
+    # cumulative cancellation drift, end/start underflow, and subnormal division overflow.
+    safe_start = np.where(start_vals > 0.0, start_vals, 1.0)
+    safe_end = np.where(end_vals > 0.0, end_vals, 1.0)
+    win_log = np.log(safe_end) - np.log(safe_start)
+    expm1_arg = win_log * ann_scale
+    del safe_start, safe_end, win_log
+
+    ann_ret_dec = np.empty(m, dtype=np.float64)
+    ann_ret_dec[expm1_arg <= -750.0] = -1.0
+    ann_ret_dec[expm1_arg >= 700.0] = np.inf
+    in_range = (expm1_arg < 700.0) & (expm1_arg > -750.0)
+    ann_ret_dec[in_range] = np.expm1(expm1_arg[in_range])
+    ann_ret_dec[has_bad] = -1.0
+    del expm1_arg, in_range
+
+    # O(T) window total return (strictly 0.0 for non-positive start)
+    total_return = np.zeros(m, dtype=np.float64)
+    pos_start = start_vals > 0.0
+    np.divide(end_vals, start_vals, out=total_return, where=pos_start)
+    total_return[pos_start] -= 1.0
+    total_return *= 100.0
 
     ann_vol = np.zeros(m, dtype=np.float64)
     sortino = np.zeros(m, dtype=np.float64)
@@ -620,10 +671,12 @@ def compute_rolling_metrics(
         np.minimum(c, 0.0, out=c)
         c *= c
         ddev = np.sqrt(c.sum(axis=1) / rw) * sqrt_ann
-        excess = ann_ret_dec[b0:b1] - rfr
+        ann_slice = ann_ret_dec[b0:b1]
+        excess = ann_slice - rfr
         s_slice = sortino[b0:b1]
-        np.divide(excess, ddev, out=s_slice, where=ddev > _VOL_EPS)
-        s_slice[ddev <= _VOL_EPS] = 0.0
+        valid_ratio = (ddev > _VOL_EPS) & np.isfinite(ann_slice)
+        np.divide(excess, ddev, out=s_slice, where=valid_ratio)
+        s_slice[~valid_ratio] = 0.0
 
         vs = v_swv[b0:b1]
         pk = pbuf[:bs]
@@ -643,18 +696,26 @@ def compute_rolling_metrics(
             np.min(pk, axis=1, out=max_dd[b0:b1])
             max_dd[b0:b1] *= 100.0
 
-    # Zero out invalid windows containing non-positive prior equity
-    if has_bad_prev.any():
-        ann_vol[has_bad_prev] = 0.0
-        sortino[has_bad_prev] = 0.0
-        ann_ret_dec[has_bad_prev] = 0.0
-    if has_bad.any():
-        ann_vol[has_bad] = 0.0
-        sortino[has_bad] = 0.0
+    # Delegate only the sparse dirty windows (non-positive equity / wipeout) to compute_extended_metrics
+    # so rolling metrics match single-series semantics identically.
+    if dirty_win.any():
+        for k in np.flatnonzero(dirty_win):
+            ext = compute_extended_metrics(
+                pd.Series(vals[k : k + win]),
+                risk_free_rate=rfr,
+                trading_days_per_year=ann_days,
+                mar=mar_val,
+            )
+            total_return[k] = ext["total_return"]
+            ann_ret_dec[k] = ext["annual_return"] / 100.0
+            ann_vol[k] = ext["annual_volatility"]
+            sortino[k] = ext["sortino_ratio"]
+            max_dd[k] = ext["max_drawdown"]
 
     sharpe = np.zeros(m, dtype=np.float64)
     vol_dec_all = ann_vol / 100.0
-    np.divide(ann_ret_dec - rfr, vol_dec_all, out=sharpe, where=vol_dec_all > _VOL_EPS)
+    valid_sharpe = (vol_dec_all > _VOL_EPS) & np.isfinite(ann_ret_dec)
+    np.divide(ann_ret_dec - rfr, vol_dec_all, out=sharpe, where=valid_sharpe)
 
     ann_return = ann_ret_dec * 100.0
     out_index = index[rw:] if index is not None else pd.RangeIndex(rw, n_vals)
@@ -713,10 +774,11 @@ def compute_metrics_batch(
         ann_dec = np.full(n_cols, -1.0, dtype=np.float64)
         pos_both = valid_start & (ends > 0.0)
         if pos_both.any():
-            ratio = ends[pos_both] / starts[pos_both]
-            exp_arg = np.log(ratio) * (ann_days / (n_rows - 1))
-            in_rng = (exp_arg < 700.0) & (exp_arg > -750.0)
             pos_idx = np.flatnonzero(pos_both)
+            exp_arg = (np.log(ends[pos_both]) - np.log(starts[pos_both])) * (ann_days / (n_rows - 1))
+            ann_dec[pos_idx[exp_arg >= 700.0]] = np.inf
+            ann_dec[pos_idx[exp_arg <= -750.0]] = -1.0
+            in_rng = (exp_arg < 700.0) & (exp_arg > -750.0)
             if in_rng.any():
                 ann_dec[pos_idx[in_rng]] = np.expm1(exp_arg[in_rng])
         ann_dec[valid_start & (ends <= 0.0)] = -1.0
@@ -768,10 +830,11 @@ def compute_metrics_batch(
                     np.minimum(min_dd, row_dd, out=min_dd)
 
             vol_sub = np.sqrt(w_m2 / w_count) * sqrt_ann
-            out[col_idx, 1] = ann_dec[col_idx] * 100.0
+            ann_sub = ann_dec[col_idx]
+            out[col_idx, 1] = ann_sub * 100.0
             out[col_idx, 2] = vol_sub * 100.0
             sh_sub = np.zeros_like(vol_sub)
-            np.divide(ann_dec[col_idx] - rfr, vol_sub, out=sh_sub, where=vol_sub > _VOL_EPS)
+            np.divide(ann_sub - rfr, vol_sub, out=sh_sub, where=(vol_sub > _VOL_EPS) & np.isfinite(ann_sub))
             out[col_idx, 3] = sh_sub
             out[col_idx, 4] = min_dd * 100.0
 
@@ -869,10 +932,27 @@ def align_portfolio_and_benchmarks(
         pd.DatetimeIndex(ps.index),
         pd.DatetimeIndex(bs.index),
     )
+    # Re-deduplicate and sort after timezone stripping (handles DST fall-back wall-clock duplicates)
+    if not ps.index.is_unique:
+        ps = ps[~ps.index.duplicated(keep="last")]
+    if not ps.index.is_monotonic_increasing:
+        ps = ps.sort_index(kind="mergesort")
+    if not bs.index.is_unique:
+        bs = bs[~bs.index.duplicated(keep="last")]
+    if not bs.index.is_monotonic_increasing:
+        bs = bs.sort_index(kind="mergesort")
 
     combined = pd.concat([ps, bs], axis=1)
     required_cols = ["Portfolio"] + present_benchmarks
     combined = combined.dropna(subset=required_cols)
+    if combined.empty:
+        return combined, present_benchmarks
+
+    # Filter out non-finite (+/-inf) entries consistently across Portfolio and all benchmarks
+    vals_2d = combined[required_cols].to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+    finite_rows = np.isfinite(vals_2d).all(axis=1)
+    if not finite_rows.all():
+        combined = combined.loc[finite_rows]
     return combined, present_benchmarks
 
 
@@ -1014,7 +1094,7 @@ def plot_performance(portfolio_df: pd.DataFrame, benchmark_df: pd.DataFrame) -> 
     normalized = combined[required_cols].copy()
     for col in required_cols:
         s0 = float(normalized[col].iloc[0])
-        if s0 > 0.0:
+        if math.isfinite(s0) and s0 > 0.0:
             normalized[col] = normalized[col] / s0
 
     plt_mod = globals().get("plt")

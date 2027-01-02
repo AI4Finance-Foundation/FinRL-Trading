@@ -343,3 +343,118 @@ def test_alignment_and_metrics_table_tz_duplicates_and_datetime64_units():
         ref = _reference_metrics(s, risk_free_rate=0.03)
         for k in ref:
             assert math.isclose(got[k], ref[k], rel_tol=1e-11, abs_tol=1e-11), k
+
+
+def test_review_regressions_prefix_overflow_underflow_dst_and_object_dtypes():
+    # 1. compute_rolling_metrics: <= 0.0 mid-series must NOT poison subsequent clean windows
+    s_mid_zero = pd.Series([100.0, 0.0, 100.0, 110.0, 105.0, 120.0])
+    roll_mid = compute_rolling_metrics(s_mid_zero, window=4)
+    # Final clean window [100, 110, 105, 120] must match compute_extended_metrics exactly
+    clean_ext = compute_extended_metrics(pd.Series([100.0, 110.0, 105.0, 120.0]))
+    assert math.isclose(float(roll_mid["total_return"].iloc[-1]), 20.0, rel_tol=1e-12)
+    assert math.isclose(float(roll_mid["annual_return"].iloc[-1]), clean_ext["annual_return"], rel_tol=1e-12)
+    assert float(roll_mid["sharpe_ratio"].iloc[-1]) > 0.0
+    assert float(roll_mid["sortino_ratio"].iloc[-1]) > 0.0
+
+    # 2. Positive exponent overflow (>= 700.0) maps to +inf with 0.0 Sharpe/Sortino/Calmar (never -100%)
+    s_boom = pd.Series([1.0, 10.0, 400.0])
+    m_boom = compute_performance_metrics(s_boom)
+    assert math.isinf(m_boom["annual_return"]) and m_boom["annual_return"] > 0.0
+    assert m_boom["sharpe_ratio"] == 0.0
+    ext_boom = compute_extended_metrics(s_boom)
+    assert math.isinf(ext_boom["annual_return"]) and ext_boom["annual_return"] > 0.0
+    assert ext_boom["sharpe_ratio"] == 0.0
+    assert ext_boom["sortino_ratio"] == 0.0
+    assert ext_boom["calmar_ratio"] == 0.0
+    roll_boom = compute_rolling_metrics(s_boom, window=3)
+    assert math.isinf(float(roll_boom["annual_return"].iloc[0])) and float(roll_boom["annual_return"].iloc[0]) > 0.0
+    assert float(roll_boom["sharpe_ratio"].iloc[0]) == 0.0
+    assert float(roll_boom["sortino_ratio"].iloc[0]) == 0.0
+    batch_boom = compute_metrics_batch(pd.DataFrame({"B": s_boom}))
+    assert math.isinf(float(batch_boom.loc["B", "annual_return"])) and float(batch_boom.loc["B", "annual_return"]) > 0.0
+    assert float(batch_boom.loc["B", "sharpe_ratio"]) == 0.0
+
+    # 3. Rolling windows with <= 0 start or wipeout match compute_extended_metrics across all 6 columns
+    for series_case, win in (
+        (pd.Series([0.0, 100.0, 110.0]), 3),
+        (pd.Series([100.0, -20.0, 120.0]), 3),
+        (pd.Series([100.0, 80.0, 40.0, 0.0]), 4),
+    ):
+        roll_c = compute_rolling_metrics(series_case, window=win)
+        ext_c = compute_extended_metrics(series_case)
+        assert math.isclose(float(roll_c["total_return"].iloc[0]), ext_c["total_return"], rel_tol=1e-12, abs_tol=1e-12)
+        assert math.isclose(float(roll_c["annual_return"].iloc[0]), ext_c["annual_return"], rel_tol=1e-12, abs_tol=1e-12)
+        assert math.isclose(float(roll_c["annual_volatility"].iloc[0]), ext_c["annual_volatility"], rel_tol=1e-12, abs_tol=1e-12)
+        assert math.isclose(float(roll_c["sharpe_ratio"].iloc[0]), ext_c["sharpe_ratio"], rel_tol=1e-12, abs_tol=1e-12)
+        assert math.isclose(float(roll_c["sortino_ratio"].iloc[0]), ext_c["sortino_ratio"], rel_tol=1e-12, abs_tol=1e-12)
+        assert math.isclose(float(roll_c["max_drawdown"].iloc[0]), ext_c["max_drawdown"], rel_tol=1e-12, abs_tol=1e-12)
+
+    # 4. log(end) - log(start) underflow/overflow & direct division on flat/subnormal series
+    s_under = pd.Series([1e200, 1e-200])
+    assert compute_performance_metrics(s_under)["annual_return"] == -100.0
+    b_under = compute_metrics_batch(pd.DataFrame({"U": s_under}))
+    assert float(b_under.loc["U", "annual_return"]) == -100.0
+
+    roll_flat = compute_rolling_metrics(pd.Series([49.0, 49.0, 49.0]), window=3)
+    assert float(roll_flat["total_return"].iloc[0]) == 0.0
+    assert float(roll_flat["annual_return"].iloc[0]) == 0.0
+
+    roll_sub = compute_rolling_metrics(pd.Series([1e-310, 1e-310]), window=2)
+    assert float(roll_sub["total_return"].iloc[0]) == 0.0
+    assert float(roll_sub["annual_return"].iloc[0]) == 0.0
+
+    # 5. compute_extended_metrics: vals[0] <= 0 -> sortino=0; all-negative -> underwater durations=0
+    ext_z0 = compute_extended_metrics(pd.Series([0.0, 100.0, 50.0, 120.0]), risk_free_rate=0.05)
+    assert ext_z0["sortino_ratio"] == 0.0
+    ext_neg = compute_extended_metrics(pd.Series([-10.0, -20.0, -15.0]))
+    assert ext_neg["max_drawdown"] == 0.0
+    assert ext_neg["max_drawdown_duration"] == 0.0
+    assert ext_neg["avg_drawdown_duration"] == 0.0
+    assert ext_neg["underwater_pct"] == 0.0
+
+    # 6. align_portfolio_and_benchmarks drops +/-inf across all columns & handles DST fall-back vs tz-naive
+    pf_inf = pd.DataFrame(
+        {"date": pd.to_datetime(["2024-01-02", "2024-01-03", "2024-01-04"]), "equity": [100.0, np.inf, 110.0]}
+    )
+    bm_inf = pd.DataFrame(
+        {"SPY": [500.0, 510.0, 520.0]},
+        index=pd.to_datetime(["2024-01-02", "2024-01-03", "2024-01-04"]),
+    )
+    aligned_inf, _ = align_portfolio_and_benchmarks(pf_inf, bm_inf)
+    assert len(aligned_inf) == 2
+    assert np.all(np.isfinite(aligned_inf.to_numpy()))
+
+    dst_times = pd.DatetimeIndex(
+        [
+            pd.Timestamp("2024-11-03 00:30:00", tz="America/New_York"),
+            pd.Timestamp("2024-11-03 01:30:00-04:00", tz="America/New_York"),
+            pd.Timestamp("2024-11-03 01:30:00-05:00", tz="America/New_York"),
+        ]
+    )
+    pf_dst = pd.DataFrame({"date": dst_times, "equity": [100.0, 102.0, 105.0]})
+    bm_dst = pd.DataFrame(
+        {"SPY": [500.0, 505.0]},
+        index=pd.DatetimeIndex(["2024-11-03 00:30:00", "2024-11-03 01:30:00"]),
+    )
+    aligned_dst, _ = align_portfolio_and_benchmarks(pf_dst, bm_dst)
+    assert len(aligned_dst) == 2
+    assert aligned_dst.index.is_unique and aligned_dst.index.is_monotonic_increasing
+    assert math.isclose(float(aligned_dst["Portfolio"].iloc[-1]), 105.0, rel_tol=1e-12)
+
+    # 7. Duplicate column names in compute_metrics_batch + object-dtype bool rejection & pd.NA support
+    dup_panel = pd.DataFrame([[100.0, 200.0], [110.0, 220.0]], columns=["A", "A"])
+    dup_res = compute_metrics_batch(dup_panel)
+    assert dup_res.shape == (2, 5)
+    assert math.isclose(float(dup_res["total_return"].iloc[0]), 10.0, rel_tol=1e-12)
+    assert math.isclose(float(dup_res["total_return"].iloc[1]), 10.0, rel_tol=1e-12)
+
+    with pytest.raises(ValueError):
+        compute_performance_metrics(pd.Series([100.0, True, 110.0], dtype=object))
+    with pytest.raises(ValueError):
+        compute_metrics_batch(pd.DataFrame({"A": [100.0, True, 110.0]}, dtype=object))
+
+    s_obj_na = pd.Series([100.0, pd.NA, 110.0], dtype=object)
+    assert math.isclose(compute_performance_metrics(s_obj_na)["total_return"], 10.0, rel_tol=1e-12)
+    b_obj_na = compute_metrics_batch(pd.DataFrame({"A": [100.0, pd.NA, 110.0]}, dtype=object))
+    assert math.isclose(float(b_obj_na["total_return"].iloc[0]), 10.0, rel_tol=1e-12)
+
