@@ -1,0 +1,368 @@
+from dataclasses import dataclass
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from src.strategies.adaptive_rotation.config_loader import load_config
+from src.strategies.adaptive_rotation.intra_group_ranking import GroupRankingResult
+from src.strategies.adaptive_rotation.portfolio_builder import (
+    PortfolioBuilder,
+    PortfolioWeights,
+    allocate_group_budgets,
+    apply_exception_multiplier,
+    build_fallback_portfolio,
+    build_portfolio_weights,
+    calculate_asset_weights_in_group,
+    calculate_risk_budget,
+    normalize_weights,
+)
+
+
+@dataclass
+class _FakeAssetScore:
+    zscore: float = 1.5
+    residual_momentum: float = 0.02
+    rank: int = 1
+    is_valid: bool = True
+
+
+def _make_ranking(group_name: str, symbols: list[str], as_of: pd.Timestamp) -> GroupRankingResult:
+    return GroupRankingResult(
+        group_name=group_name,
+        asset_scores={s: _FakeAssetScore(rank=i + 1) for i, s in enumerate(symbols)},
+        ranked_assets=list(symbols),
+        top_n_assets=list(symbols),
+        as_of_date=as_of,
+    )
+
+
+def _make_regime(slow_state: str = "risk_on", fast_active: bool = False, group_cap: float = 1.0, cash_floor: float = 0.0):
+    return SimpleNamespace(
+        fast_risk_off=SimpleNamespace(is_active=fast_active),
+        slow_regime=SimpleNamespace(state=SimpleNamespace(value=slow_state)),
+        effective_group_cap=group_cap,
+        effective_cash_floor=cash_floor,
+    )
+
+
+def test_inverse_volatility_handles_zero_negative_and_non_finite_vols():
+    vols = {
+        "LOW": 0.1,
+        "HIGH": 0.4,
+        "ZERO": 0.0,
+        "NEG": -0.2,
+        "NAN": float("nan"),
+        "INF": float("inf"),
+    }
+    weights = calculate_asset_weights_in_group(
+        "tech",
+        1.0,
+        list(vols.keys()),
+        equal_weight=False,
+        scheme="inverse_vol",
+        volatilities=vols,
+    )
+    # Invalid vols must receive 0.0 (no ZeroDivisionError, no inf/nan)
+    assert weights["ZERO"] == 0.0
+    assert weights["NEG"] == 0.0
+    assert weights["NAN"] == 0.0
+    assert weights["INF"] == 0.0
+    # Valid vols split 1.0 in 4:1 ratio -> 0.8 and 0.2
+    assert weights["LOW"] == pytest.approx(0.8)
+    assert weights["HIGH"] == pytest.approx(0.2)
+    assert sum(weights.values()) == pytest.approx(1.0)
+
+    # All invalid vols -> all 0.0 weights safely (fail-safe to cash)
+    all_bad = calculate_asset_weights_in_group(
+        "tech",
+        1.0,
+        ["ZERO", "NEG", "NAN"],
+        equal_weight=False,
+        scheme="inverse_vol",
+        volatilities={"ZERO": 0.0, "NEG": -1.0, "NAN": float("nan")},
+    )
+    assert all(v == 0.0 for v in all_bad.values())
+
+    # Group-level inverse-volatility allocation also handles invalid vols
+    gb = allocate_group_budgets(
+        ["g1", "g2", "g_bad"],
+        0.6,
+        scheme="inverse_vol",
+        volatilities={"g1": 0.1, "g2": 0.2, "g_bad": 0.0},
+        max_group_weight=0.30,
+    )
+    # g1 gets capped at 0.30, excess 0.10 redistributes to g2 -> 0.30, g_bad gets 0.0
+    assert gb["g1"] == pytest.approx(0.30)
+    assert gb["g2"] == pytest.approx(0.30)
+    assert gb["g_bad"] == pytest.approx(0.0)
+    assert sum(gb.values()) == pytest.approx(0.60)
+
+
+def test_waterfilling_cap_redistribution_conserves_budget_and_respects_caps():
+    # 3 groups, budget=1.0, max_group_weight=0.30 -> max feasible total = 0.90 (each 0.30)
+    gb_infeasible = allocate_group_budgets(["a", "b", "c"], 1.0, max_group_weight=0.30)
+    for v in gb_infeasible.values():
+        assert v == pytest.approx(0.30)
+    assert sum(gb_infeasible.values()) == pytest.approx(0.90)
+
+    # 4 assets with inverse-vol where 1 asset dominates (vol=0.05 vs 0.50) and max_weight=0.30
+    vols = {"A": 0.05, "B": 0.25, "C": 0.25, "D": 0.50}
+    w = calculate_asset_weights_in_group(
+        "g",
+        1.0,
+        ["A", "B", "C", "D"],
+        scheme="inverse_vol",
+        volatilities=vols,
+        max_weight=0.30,
+    )
+    assert all(v <= 0.30 + 1e-12 for v in w.values())
+    assert sum(w.values()) == pytest.approx(1.0)
+    assert w["A"] == pytest.approx(0.30)
+    # Remaining 0.70 split in 1/0.25 : 1/0.25 : 1/0.50 = 4:4:2 -> 7/15, 7/15, 7/30
+    assert w["B"] == pytest.approx(0.70 * 4 / 10)
+    assert w["C"] == pytest.approx(0.70 * 4 / 10)
+    assert w["D"] == pytest.approx(0.70 * 2 / 10)
+
+    # Joint per-asset + per-group cap with exception multiplier in build_portfolio_weights
+    dt = pd.Timestamp("2024-02-01")
+    rankings = {
+        "g1": _make_ranking("g1", ["A1", "A2", "A3"], dt),
+        "g2": _make_ranking("g2", ["B1", "B2", "B3"], dt),
+    }
+    pw = build_portfolio_weights(
+        active_groups=["g1", "g2"],
+        group_rankings=rankings,
+        exception_symbols=["A1", "A1", "B1"],  # duplicate A1 must not compound
+        risk_budget=1.0,
+        regime_state="risk_on",
+        as_of_date=dt,
+        max_assets_per_group=3,
+        exception_weight_multiplier=2.0,
+        max_weight=0.25,
+        max_group_weight=0.40,
+    )
+    assert pw.validate()
+    assert all(0.0 <= v <= 0.25 + 1e-12 for v in pw.weights.values())
+    assert sum(pw.asset_allocations["g1"].values()) <= 0.40 + 1e-12
+    assert sum(pw.asset_allocations["g2"].values()) <= 0.40 + 1e-12
+    assert pw.get_invested_weight() == pytest.approx(0.80)
+
+
+def test_exception_multiplier_conserves_risk_budget_and_deduplicates():
+    dt = pd.Timestamp("2024-02-01")
+    rankings = {
+        "g1": _make_ranking("g1", ["A1", "A2"], dt),
+        "g2": _make_ranking("g2", ["B1", "B2"], dt),
+    }
+    # Risk-off budget = 0.50 (mandatory 50% cash floor)
+    pw = build_portfolio_weights(
+        active_groups=["g1", "g2"],
+        group_rankings=rankings,
+        exception_symbols=["A1", "A1"],  # duplicate A1
+        risk_budget=0.50,
+        regime_state="risk_off",
+        as_of_date=dt,
+        max_assets_per_group=2,
+        exception_weight_multiplier=1.5,
+    )
+    assert pw.validate()
+    # Total invested MUST conserve risk_budget == 0.50 (cash == 0.50)
+    assert pw.get_invested_weight() == pytest.approx(0.50)
+    assert pw.cash_weight == pytest.approx(0.50)
+    # A1 has 1.5x weight of A2 (not 1.5^2 = 2.25x!)
+    assert pw.weights["A1"] / pw.weights["A2"] == pytest.approx(1.5)
+
+    # Standalone apply_exception_multiplier with preserve_total=True vs False
+    base = {"A": 0.25, "B": 0.25}
+    unconserved = apply_exception_multiplier(base, ["A", "A"], 1.5, preserve_total=False)
+    assert unconserved["A"] == pytest.approx(0.375)
+    assert unconserved["B"] == pytest.approx(0.25)
+    conserved = apply_exception_multiplier(base, ["A", "A"], 1.5, preserve_total=True)
+    assert sum(conserved.values()) == pytest.approx(0.50)
+    assert conserved["A"] / conserved["B"] == pytest.approx(1.5)
+
+
+def test_duplicate_symbols_empty_groups_zero_budget_and_sanitization():
+    dt = pd.Timestamp("2024-02-01")
+
+    # Duplicate group names and duplicate asset symbols must not silently drop budget
+    gb = allocate_group_budgets(["tech", "tech", "bio"], 0.9)
+    assert list(gb.keys()) == ["tech", "bio"]
+    assert sum(gb.values()) == pytest.approx(0.9)
+
+    aw = calculate_asset_weights_in_group("tech", 0.6, ["AAPL", "AAPL", "MSFT"])
+    assert list(aw.keys()) == ["AAPL", "MSFT"]
+    assert sum(aw.values()) == pytest.approx(0.6)
+
+    # Shared symbol across two active groups accumulates instead of overwriting
+    rankings = {
+        "g1": _make_ranking("g1", ["NVDA", "AMD"], dt),
+        "g2": _make_ranking("g2", ["NVDA", "INTC"], dt),
+        "g_empty": _make_ranking("g_empty", [], dt),
+    }
+    pw_uncapped = build_portfolio_weights(
+        active_groups=["g1", "g2", "g_empty"],
+        group_rankings=rankings,
+        exception_symbols=[],
+        risk_budget=1.0,
+        regime_state="risk_on",
+        as_of_date=dt,
+        max_assets_per_group=2,
+    )
+    assert pw_uncapped.validate()
+    assert "g_empty" not in pw_uncapped.group_budgets
+    assert pw_uncapped.weights["NVDA"] == pytest.approx(0.50)
+    assert pw_uncapped.weights["AMD"] == pytest.approx(0.25)
+    assert pw_uncapped.weights["INTC"] == pytest.approx(0.25)
+    assert pw_uncapped.get_invested_weight() == pytest.approx(1.0)
+
+    # Shared symbol with per-asset + per-group caps + exception multiplier
+    pw = build_portfolio_weights(
+        active_groups=["g1", "g2", "g_empty"],
+        group_rankings=rankings,
+        exception_symbols=["NVDA"],
+        risk_budget=1.0,
+        regime_state="risk_on",
+        as_of_date=dt,
+        max_assets_per_group=2,
+        exception_weight_multiplier=1.5,
+        max_weight=0.40,
+        max_group_weight=0.35,
+    )
+    assert pw.validate()
+    assert "g_empty" not in pw.group_budgets
+    assert pw.weights["NVDA"] <= 0.40 + 1e-12
+    assert sum(pw.asset_allocations["g1"].values()) <= 0.35 + 1e-12
+    assert sum(pw.asset_allocations["g2"].values()) <= 0.35 + 1e-12
+    # Two groups capped at 0.35 -> max feasible invested total is 0.70
+    assert pw.get_invested_weight() == pytest.approx(0.70)
+
+    # Zero risk budget -> 0 weights, cash = 1.0
+    pw_zero = build_portfolio_weights(
+        active_groups=["g1"],
+        group_rankings=rankings,
+        exception_symbols=[],
+        risk_budget=0.0,
+        regime_state="risk_off",
+        as_of_date=dt,
+    )
+    assert pw_zero.validate()
+    assert pw_zero.get_invested_weight() == 0.0
+    assert pw_zero.cash_weight == 1.0
+
+    # normalize_weights sanitizes NaN / inf / negative and never aliases input
+    raw = {"A": float("nan"), "B": float("inf"), "C": -0.5, "D": 1.2}
+    normed = normalize_weights(raw, max_total=1.0)
+    assert normed is not raw
+    assert normed["A"] == 0.0 and normed["B"] == 0.0 and normed["C"] == 0.0
+    assert normed["D"] == pytest.approx(1.0)
+
+    zero_norm = normalize_weights({"A": 0.5}, max_total=0.0)
+    assert zero_norm == {"A": 0.0}
+
+    # PortfolioWeights.validate rejects negative, NaN, inf weights and bad cash
+    assert PortfolioWeights(dt, {"A": -0.2, "B": 0.8}, [], [], 0.4, "risk_on", 1.0, {}, {}).validate() is False
+    assert PortfolioWeights(dt, {"A": float("inf"), "B": 0.5}, [], [], 0.5, "risk_on", 1.0, {}, {}).validate() is False
+    assert PortfolioWeights(dt, {"A": 0.5}, [], [], -0.5, "risk_on", 0.5, {}, {}).validate() is False
+
+
+def test_fallback_deduplication_and_invalid_parameters():
+    dt = pd.Timestamp("2024-02-01")
+    fb = build_fallback_portfolio(["SPY", "SPY", "QQQ"], 0.8, "risk_on", dt, max_weight=0.35)
+    assert fb.validate()
+    assert list(fb.weights.keys()) == ["SPY", "QQQ"]
+    assert fb.weights["SPY"] == pytest.approx(0.35)
+    assert fb.weights["QQQ"] == pytest.approx(0.35)
+    assert fb.cash_weight == pytest.approx(0.30)
+    assert fb.asset_allocations["FALLBACK"] is not fb.weights
+
+    # Validation errors
+    with pytest.raises(ValueError):
+        calculate_risk_budget(_make_regime(), risk_on_budget=1.5)
+    with pytest.raises(ValueError):
+        allocate_group_budgets(["g1"], -0.1)
+    with pytest.raises(ValueError):
+        allocate_group_budgets(["g1"], 0.5, max_group_weight=0.0)
+    with pytest.raises(ValueError):
+        calculate_asset_weights_in_group("g1", 0.5, ["A"], max_weight=float("nan"))
+    with pytest.raises(ValueError):
+        apply_exception_multiplier({"A": 0.5}, ["A"], -1.0)
+    with pytest.raises(ValueError):
+        build_portfolio_weights(
+            ["g1"],
+            {"g1": _make_ranking("g1", ["A"], dt)},
+            [],
+            0.5,
+            "risk_on",
+            dt,
+            max_assets_per_group=0,
+        )
+
+
+def test_portfolio_builder_integration_and_randomized_constraint_invariants():
+    cfg_path = Path(__file__).parents[1] / "src" / "strategies" / "AdaptiveRotationConf_v1.2.2.yaml"
+    cfg = load_config(str(cfg_path))
+    cfg.portfolio.weighting.scheme = "inverse_vol"
+    builder = PortfolioBuilder(cfg)
+
+    dt = pd.Timestamp("2024-06-28")
+    groups = list(cfg.asset_groups.keys())
+    gs = SimpleNamespace(active_groups=groups)
+    rankings = {
+        g: _make_ranking(g, cfg.asset_groups[g].symbols[:3], dt)
+        for g in groups
+    }
+    exc = SimpleNamespace(get_qualified_symbols=lambda: [cfg.asset_groups[groups[0]].symbols[0]])
+    vols = {s: float(0.10 + 0.05 * (i % 7)) for i, s in enumerate(cfg.get_all_symbols())}
+
+    res = builder.build(
+        regime_result=_make_regime("neutral", group_cap=0.35, cash_floor=0.1),
+        group_strength=gs,
+        group_rankings=rankings,
+        exceptions=exc,
+        as_of_date=dt,
+        asset_volatilities=vols,
+        max_weight=0.20,
+    )
+    pw = res.portfolio
+    assert pw.validate()
+    expected_max = min(pw.risk_budget, cfg.portfolio.max_active_groups * 0.35)
+    assert pw.get_invested_weight() == pytest.approx(expected_max)
+    assert all(v <= 0.20 + 1e-12 for v in pw.weights.values())
+    assert all(sum(a.values()) <= 0.35 + 1e-12 for a in pw.asset_allocations.values())
+
+    # Randomized stress test across 50 portfolios with caps & inverse-vol
+    rng = np.random.default_rng(99)
+    for _ in range(50):
+        n_groups = 8
+        g_names = [f"G{i}" for i in range(n_groups)]
+        g_rank = {}
+        all_syms = []
+        for g in g_names:
+            syms = [f"{g}_S{j}" for j in range(12)]
+            all_syms.extend(syms)
+            g_rank[g] = _make_ranking(g, syms, dt)
+        vols_r = {s: float(rng.choice([0.05, 0.15, 0.30, 0.60, 0.0, float("nan")])) for s in all_syms}
+        budget = float(rng.choice([0.0, 0.5, 0.8, 1.0]))
+        exc_syms = list(rng.choice(all_syms, size=10, replace=False))
+        pw_r = build_portfolio_weights(
+            active_groups=g_names,
+            group_rankings=g_rank,
+            exception_symbols=exc_syms,
+            risk_budget=budget,
+            regime_state="neutral",
+            as_of_date=dt,
+            max_assets_per_group=6,
+            exception_weight_multiplier=1.8,
+            max_weight=0.08,
+            max_group_weight=0.20,
+            asset_volatilities=vols_r,
+            weighting_scheme="inverse_vol",
+        )
+        assert pw_r.validate()
+        assert all(0.0 <= v <= 0.08 + 1e-12 for v in pw_r.weights.values())
+        assert all(sum(a.values()) <= 0.20 + 1e-12 for a in pw_r.asset_allocations.values())
+        assert pw_r.get_invested_weight() <= budget + 1e-12
