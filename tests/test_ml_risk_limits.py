@@ -181,3 +181,122 @@ def test_apply_risk_limits_stock_only_without_sector_column():
     out_inf = strategy.apply_risk_limits(df_infeasible)
     assert np.isclose(out_inf["weight"].sum(), 0.90, atol=1e-9)
     assert np.allclose(out_inf["weight"].to_numpy(), [0.30, 0.30, 0.30], atol=1e-9)
+
+
+def test_apply_risk_limits_all_nan_sectors_does_not_raise_key_error():
+    """All-NaN sector column must not build a MultiIndex or raise KeyError."""
+    strategy = _make_strategy(max_weight_per_stock=0.25, max_sector_weight=0.30)
+    df = pd.DataFrame(
+        [
+            {"gvkey": "N0", "sector": np.nan, "weight": 0.50},
+            {"gvkey": "N1", "sector": np.nan, "weight": 0.30},
+            {"gvkey": "N2", "sector": None, "weight": 0.15},
+            {"gvkey": "N3", "sector": pd.NA, "weight": 0.05},
+        ]
+    )
+    out = strategy.apply_risk_limits(df)
+    indexed = out.set_index("gvkey")["weight"]
+
+    assert out["weight"].notna().all()
+    assert np.isclose(out["weight"].sum(), 1.0, atol=1e-9)
+    assert (out["weight"] <= 0.25 + 1e-9).all()
+    # Original proportions 10:6:3:1 scaled by 2.5 -> N0=0.25 (capped), N1=0.25 (capped),
+    # remaining 0.50 split 3:1 -> N2=0.375 (capped at 0.25), N3 gets remaining 0.25.
+    assert np.isclose(indexed["N0"], 0.25, atol=1e-9)
+    assert np.isclose(indexed["N1"], 0.25, atol=1e-9)
+    assert np.isclose(indexed["N2"], 0.25, atol=1e-9)
+    assert np.isclose(indexed["N3"], 0.25, atol=1e-9)
+
+    # Also verify feasible all-NaN case where redistribution stays strictly below cap:
+    # 10:6:3:1 with cap 0.30 -> scaled [0.50, 0.30, 0.15, 0.05] -> capped N0=0.30, N1=0.30,
+    # remaining 0.40 split 3:1 -> N2=0.30 (capped), N3=0.10.
+    strategy_30 = _make_strategy(max_weight_per_stock=0.30, max_sector_weight=0.30)
+    out_30 = strategy_30.apply_risk_limits(df)
+    indexed_30 = out_30.set_index("gvkey")["weight"]
+    assert np.isclose(out_30["weight"].sum(), 1.0, atol=1e-9)
+    assert np.isclose(indexed_30["N0"], 0.30, atol=1e-9)
+    assert np.isclose(indexed_30["N1"], 0.30, atol=1e-9)
+    assert np.isclose(indexed_30["N2"], 0.30, atol=1e-9)
+    assert np.isclose(indexed_30["N3"], 0.10, atol=1e-9)
+
+
+def test_apply_risk_limits_duplicate_index_matches_reset_index():
+    """Duplicate DataFrame index labels (e.g., pd.concat without ignore_index) must not raise IndexError."""
+    strategy = _make_strategy(max_weight_per_stock=0.20, max_sector_weight=0.35)
+    part_a = pd.DataFrame(
+        [
+            {"gvkey": "T0", "sector": "Tech", "weight": 0.50},
+            {"gvkey": "T1", "sector": "Tech", "weight": 0.10},
+            {"gvkey": "H0", "sector": "Health", "weight": 0.10},
+        ],
+        index=[0, 1, 2],
+    )
+    part_b = pd.DataFrame(
+        [
+            {"gvkey": "T2", "sector": "Tech", "weight": 0.05},
+            {"gvkey": "E0", "sector": "Energy", "weight": 0.15},
+            {"gvkey": "E1", "sector": "Energy", "weight": 0.10},
+        ],
+        index=[0, 1, 2],
+    )
+    dup_df = pd.concat([part_a, part_b])  # duplicate index [0, 1, 2, 0, 1, 2]
+    assert not dup_df.index.is_unique
+
+    out_dup = strategy.apply_risk_limits(dup_df)
+    out_unique = strategy.apply_risk_limits(dup_df.reset_index(drop=True))
+
+    assert (dup_df.index == out_dup.index).all()
+    assert np.allclose(out_dup["weight"].to_numpy(), out_unique["weight"].to_numpy(), atol=1e-12)
+    # Max feasible capacities: Tech=0.35 (3*0.20 capped by 0.35), Health=0.20 (1*0.20), Energy=0.35 (2*0.20 capped by 0.35) -> 0.90
+    assert np.isclose(out_dup["weight"].sum(), 0.90, atol=1e-9)
+    assert (out_dup.groupby("sector")["weight"].sum() <= 0.35 + 1e-9).all()
+
+    # Also verify without sector column
+    dup_no_sec = dup_df.drop(columns=["sector"])
+    out_no_sec = strategy.apply_risk_limits(dup_no_sec)
+    out_no_sec_ref = strategy.apply_risk_limits(dup_no_sec.reset_index(drop=True))
+    assert np.allclose(out_no_sec["weight"].to_numpy(), out_no_sec_ref["weight"].to_numpy(), atol=1e-12)
+    assert np.isclose(out_no_sec["weight"].sum(), 1.0, atol=1e-9)
+
+
+def test_apply_risk_limits_non_finite_weights_and_missing_sector_cap():
+    """+inf/-inf weights are ignored without producing NaN, and NaN-sector singletons respect max_sector_weight."""
+    strategy = _make_strategy(max_weight_per_stock=0.50, max_sector_weight=0.50)
+    df_inf = pd.DataFrame(
+        [
+            {"gvkey": "A", "sector": "Tech", "weight": 0.60},
+            {"gvkey": "B", "sector": "Tech", "weight": np.inf},
+            {"gvkey": "C", "sector": "Health", "weight": 0.40},
+            {"gvkey": "D", "sector": "Energy", "weight": -np.inf},
+        ]
+    )
+    out_inf = strategy.apply_risk_limits(df_inf)
+    indexed_inf = out_inf.set_index("gvkey")["weight"]
+
+    assert out_inf["weight"].notna().all()
+    assert np.isfinite(out_inf["weight"]).all()
+    assert np.isclose(out_inf["weight"].sum(), 1.0, atol=1e-9)
+    assert indexed_inf["B"] == 0.0
+    assert indexed_inf["D"] == 0.0
+    assert np.isclose(indexed_inf["A"], 0.50, atol=1e-9)
+    assert np.isclose(indexed_inf["C"], 0.50, atol=1e-9)
+
+    # When max_sector_weight < max_weight_per_stock, a NaN-sector singleton is capped at max_sector_weight
+    tight_sec_strategy = _make_strategy(max_weight_per_stock=0.30, max_sector_weight=0.15)
+    df_na_cap = pd.DataFrame(
+        [
+            {"gvkey": "N0", "sector": np.nan, "weight": 0.60},
+            {"gvkey": "H0", "sector": "Health", "weight": 0.10},
+            {"gvkey": "H1", "sector": "Health", "weight": 0.10},
+            {"gvkey": "E0", "sector": "Energy", "weight": 0.10},
+            {"gvkey": "E1", "sector": "Energy", "weight": 0.10},
+        ]
+    )
+    out_cap = tight_sec_strategy.apply_risk_limits(df_na_cap)
+    indexed_cap = out_cap.set_index("gvkey")["weight"]
+    # Health cap = min(0.15, 2*0.30)=0.15, Energy cap = 0.15, N0 singleton cap = min(0.15, 0.30)=0.15 -> max feasible = 0.45
+    assert np.isclose(indexed_cap["N0"], 0.15, atol=1e-9)
+    assert np.isclose(out_cap.groupby("sector")["weight"].sum()["Health"], 0.15, atol=1e-9)
+    assert np.isclose(out_cap.groupby("sector")["weight"].sum()["Energy"], 0.15, atol=1e-9)
+    assert np.isclose(out_cap["weight"].sum(), 0.45, atol=1e-9)
+
